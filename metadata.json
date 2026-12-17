@@ -1,0 +1,6 @@
+{
+  "name": "FulfillRadar EU",
+  "description": "Agentický srovnávač evropského fulfillmentu, cen, skrytých poplatků, recenzí, finančních výsledků a kolektor zpráv s archivací zdrojů a týdenními PDF reporty.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

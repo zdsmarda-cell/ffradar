@@ -1,0 +1,810 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import 'dotenv/config';
+import express from 'express';
+import { createServer as createViteServer } from 'vite';
+import { store } from './src/server/db/store.ts';
+import {
+  ensureSnapshotVariants,
+  fetchAndArchiveUrl,
+  readArchiveVariant,
+  validateSafePublicUrl,
+} from './src/server/services/archiver.ts';
+import {
+  discoverLinkedInContacts,
+  discoverVerifiedClientsWithAI,
+  researchAndAddProvider,
+  researchShippingRatesWithAI,
+  runAgentSync,
+  runSearchDiscovery,
+  verifyClientsWithAI,
+} from './src/server/services/agentCollector.ts';
+import {
+  generateWeeklyPdfReport,
+  getReportFilePath,
+  getSchemaSqlPath,
+} from './src/server/services/pdfGenerator.ts';
+import type {
+  AppLanguage,
+  ArchiveVariantKey,
+  ClientReference,
+  ContactPerson,
+  FinancialReport,
+  MonitoredSource,
+  SearchQueryScope,
+  SearchQuerySource,
+  ServicePrice,
+  ShippingRate,
+  SourceType,
+} from './src/types/fulfillment.ts';
+
+const PORT = Number(process.env.PORT || 3000);
+const SYNC_INTERVAL_HOURS = Math.max(1, Number(process.env.SYNC_INTERVAL_HOURS || 24));
+
+function computeNextWeeklyMonday(): string {
+  const now = new Date();
+  const targetDay = Number(process.env.WEEKLY_REPORT_DAY || 1); // Monday
+  const diff = (targetDay - now.getDay() + 7) % 7 || 7;
+  const next = new Date(now.getTime() + diff * 24 * 60 * 60 * 1000);
+  next.setHours(7, 0, 0, 0);
+  return next.toISOString();
+}
+
+function scheduleAutomation() {
+  const intervalMs = SYNC_INTERVAL_HOURS * 60 * 60 * 1000;
+  let nextSync = new Date(Date.now() + intervalMs).toISOString();
+  let nextReport = computeNextWeeklyMonday();
+  store.setScheduleMetadata(nextSync, nextReport);
+
+  setInterval(async () => {
+    try {
+      console.log('[Scheduler] Running scheduled daily synchronization...');
+      await runAgentSync();
+    } catch (err) {
+      console.error('[Scheduler] Daily sync failed:', err);
+    } finally {
+      nextSync = new Date(Date.now() + intervalMs).toISOString();
+      store.setScheduleMetadata(nextSync, computeNextWeeklyMonday());
+    }
+  }, intervalMs);
+
+  // Weekly automatic PDF report check every 6 hours
+  setInterval(async () => {
+    try {
+      const dash = await store.getDashboard();
+      const latest = dash.weeklyReports[0];
+      const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+      if (!latest || Date.now() - new Date(latest.createdAt).getTime() >= sevenDaysMs) {
+        console.log('[Scheduler] Generating automated weekly PDF summary...');
+        await generateWeeklyPdfReport('auto_weekly');
+      }
+      nextReport = computeNextWeeklyMonday();
+      store.setScheduleMetadata(nextSync, nextReport);
+    } catch (err) {
+      console.error('[Scheduler] Weekly PDF generation failed:', err);
+    }
+  }, 6 * 60 * 60 * 1000);
+}
+
+async function startServer() {
+  await store.init();
+  const initialData = await store.getDashboard();
+  if (initialData.weeklyReports.length === 0) {
+    try {
+      await generateWeeklyPdfReport('auto_weekly');
+    } catch (err) {
+      console.warn('[Init] Initial weekly PDF generation skipped:', err);
+    }
+  }
+  scheduleAutomation();
+
+  const app = express();
+  app.use(express.json({ limit: '1mb' }));
+
+  app.get('/api/dashboard', async (_req, res) => {
+    try {
+      const payload = await store.getDashboard();
+      res.json(payload);
+    } catch (err) {
+      console.error('GET /api/dashboard error:', err);
+      res.status(500).json({ error: 'Nepodařilo se načíst data dashboardu.' });
+    }
+  });
+
+  app.post('/api/sync', async (req, res) => {
+    try {
+      const body = req.body as {
+        sourceId?: string;
+        providerId?: string;
+        customTopic?: string;
+      };
+      const result = await runAgentSync({
+        sourceId: typeof body.sourceId === 'string' ? body.sourceId : undefined,
+        providerId: typeof body.providerId === 'string' ? body.providerId : undefined,
+        customTopic: typeof body.customTopic === 'string' ? body.customTopic.slice(0, 220) : undefined,
+      });
+      const dashboard = await store.getDashboard();
+      res.json({ result, dashboard });
+    } catch (err) {
+      console.error('POST /api/sync error:', err);
+      const message = err instanceof Error ? err.message : 'Synchronizace selhala.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/providers/research', async (req, res) => {
+    try {
+      const { name, country, websiteUrl } = req.body as {
+        name?: string;
+        country?: string;
+        websiteUrl?: string;
+      };
+      if (!name?.trim() || !country?.trim() || !websiteUrl?.trim()) {
+        res.status(400).json({ error: 'Vyplňte název operátora, zemi a platnou URL webu.' });
+        return;
+      }
+      await validateSafePublicUrl(websiteUrl.trim());
+      const out = await researchAndAddProvider({
+        name: name.trim().slice(0, 120),
+        country: country.trim().slice(0, 80),
+        websiteUrl: websiteUrl.trim(),
+      });
+      const dashboard = await store.getDashboard();
+      res.status(201).json({ ...out, dashboard });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Nepodařilo se přidat operátora.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/sources', async (req, res) => {
+    try {
+      const body = req.body as {
+        name?: string;
+        url?: string;
+        providerId?: string | null;
+        sourceType?: SourceType;
+        language?: string;
+        region?: string;
+        checkFrequency?: 'daily' | 'weekly';
+        notes?: string;
+      };
+      if (!body.name?.trim() || !body.url?.trim()) {
+        res.status(400).json({ error: 'Vyplňte název zdroje a platnou URL adresu.' });
+        return;
+      }
+      const parsed = await validateSafePublicUrl(body.url.trim());
+      const dash = await store.getDashboard();
+      const matchedProvider = body.providerId
+        ? dash.providers.find((p) => p.id === body.providerId)
+        : null;
+
+      const { snapshot, liveFetched } = await fetchAndArchiveUrl(
+        parsed.toString(),
+        body.name.trim(),
+      );
+      await store.addArchive(snapshot);
+
+      const newSource: MonitoredSource = {
+        id: `src_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
+        providerId: matchedProvider?.id ?? null,
+        providerName: matchedProvider?.name ?? 'Globální / EU trh',
+        name: body.name.trim().slice(0, 200),
+        url: parsed.toString(),
+        sourceType: body.sourceType || 'zpravodajstvi',
+        language: (body.language || 'EN').trim().slice(0, 16),
+        region: (body.region || 'Global / EU').trim().slice(0, 64),
+        checkFrequency: body.checkFrequency === 'weekly' ? 'weekly' : 'daily',
+        active: true,
+        lastCheckedAt: snapshot.fetchedAt,
+        lastStatus: liveFetched ? 'ok' : 'warning',
+        lastHttpCode: snapshot.httpStatus,
+        lastArchiveId: snapshot.id,
+        itemsExtracted: 1,
+        notes: (body.notes || '').trim().slice(0, 400),
+      };
+
+      await store.addMonitoredSource(newSource);
+      const dashboard = await store.getDashboard();
+      res.status(201).json({ source: newSource, dashboard });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Nepodařilo se přidat zdroj.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/search-queries', async (req, res) => {
+    try {
+      const body = req.body as {
+        query?: string;
+        language?: string;
+        region?: string;
+        scope?: SearchQueryScope;
+        autoAddProviders?: boolean;
+        notes?: string;
+      };
+      if (!body.query?.trim()) {
+        res.status(400).json({ error: 'Zadejte vyhledávací frázi.' });
+        return;
+      }
+      const sq: SearchQuerySource = {
+        id: `sq_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
+        query: body.query.trim().slice(0, 320),
+        language: (body.language || 'EN').trim().slice(0, 16),
+        region: (body.region || 'Global / EU').trim().slice(0, 64),
+        scope: body.scope || 'discover_providers',
+        autoAddProviders: body.autoAddProviders !== false,
+        active: true,
+        lastRunAt: null,
+        lastStatus: 'pending',
+        providersDiscovered: 0,
+        sourcesDiscovered: 0,
+        newsDiscovered: 0,
+        contactsDiscovered: 0,
+        notes: (body.notes || '').trim().slice(0, 320),
+      };
+      await store.addSearchQuery(sq);
+      const dashboard = await store.getDashboard();
+      res.status(201).json({ searchQuery: sq, dashboard });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Nepodařilo se přidat vyhledávací frázi.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.patch('/api/search-queries/:id', async (req, res) => {
+    try {
+      const body = req.body as { active?: boolean; autoAddProviders?: boolean };
+      const updated = await store.updateSearchQuery(req.params.id, {
+        ...(typeof body.active === 'boolean' ? { active: body.active } : {}),
+        ...(typeof body.autoAddProviders === 'boolean'
+          ? { autoAddProviders: body.autoAddProviders }
+          : {}),
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Vyhledávací fráze nebyla nalezena.' });
+        return;
+      }
+      const dashboard = await store.getDashboard();
+      res.json({ searchQuery: updated, dashboard });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Úprava fráze selhala.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/search-queries/run', async (req, res) => {
+    try {
+      const body = req.body as { queryId?: string };
+      const result = await runSearchDiscovery(
+        typeof body.queryId === 'string' && body.queryId.trim() ? body.queryId.trim() : undefined,
+      );
+      const dashboard = await store.getDashboard();
+      res.json({ result, dashboard });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'AI vyhledávání podle frází selhalo.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/contacts', async (req, res) => {
+    try {
+      const body = req.body as Partial<ContactPerson>;
+      if (!body.providerId || !body.fullName?.trim() || !body.position?.trim()) {
+        res.status(400).json({ error: 'Vyplňte operátora, jméno osoby a pozici.' });
+        return;
+      }
+      const srcUrl = body.sourceUrl?.trim() || 'https://www.linkedin.com';
+      await validateSafePublicUrl(srcUrl);
+
+      const contact: ContactPerson = {
+        id: `cnt_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
+        providerId: body.providerId,
+        fullName: body.fullName.trim().slice(0, 160),
+        position: body.position.trim().slice(0, 160),
+        department: (body.department || 'Obchod').trim().slice(0, 100),
+        email: (body.email || '').trim().slice(0, 160),
+        phone: (body.phone || '').trim().slice(0, 60),
+        linkedinUrl: (body.linkedinUrl || '').trim().slice(0, 300),
+        location: (body.location || 'EU').trim().slice(0, 100),
+        sourceUrl: srcUrl,
+        sourceName: (body.sourceName || 'Ruční záznam / Web').trim().slice(0, 160),
+        archiveId: null,
+        updatedAt: new Date().toISOString(),
+      };
+      await store.addContact(contact);
+      const dashboard = await store.getDashboard();
+      res.status(201).json({ contact, dashboard });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Nepodařilo se uložit kontakt.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/contacts/discover-linkedin', async (req, res) => {
+    try {
+      const body = req.body as { providerId?: string };
+      const result = await discoverLinkedInContacts(
+        typeof body.providerId === 'string' && body.providerId.trim()
+          ? body.providerId.trim()
+          : undefined,
+      );
+      const dashboard = await store.getDashboard();
+      res.json({ result, dashboard });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Dohledání kontaktů na LinkedInu selhalo.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/clients', async (req, res) => {
+    try {
+      const body = req.body as Partial<ClientReference> & { servicesText?: string };
+      if (!body.providerId || !body.clientName?.trim() || !body.sinceDate?.trim()) {
+        res.status(400).json({ error: 'Vyplňte operátora, název klienta a datum začátku spolupráce.' });
+        return;
+      }
+      const srcUrl = body.sourceUrl?.trim() || 'https://or.justice.cz';
+      await validateSafePublicUrl(srcUrl);
+
+      const services = Array.isArray(body.services)
+        ? body.services
+        : (body.servicesText || 'B2C fulfillment')
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+
+      const client: ClientReference = {
+        id: `cli_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
+        providerId: body.providerId,
+        clientName: body.clientName.trim().slice(0, 180),
+        industry: (body.industry || 'E-commerce').trim().slice(0, 120),
+        country: (body.country || 'CZ').trim().slice(0, 40),
+        sinceDate: body.sinceDate.trim().slice(0, 20),
+        untilDate: body.untilDate ? String(body.untilDate).trim().slice(0, 20) : null,
+        status:
+          body.status === 'historical' || body.status === 'unverified' ? body.status : 'active',
+        verificationNote: (body.verificationNote || 'Ručně ověřený záznam se zdrojovou URL.').trim().slice(0, 260),
+        lastVerifiedAt: new Date().toISOString(),
+        services,
+        clientRevenueEurM:
+          body.clientRevenueEurM !== undefined && body.clientRevenueEurM !== null && String(body.clientRevenueEurM) !== ''
+            ? Number(body.clientRevenueEurM)
+            : null,
+        annualParcels:
+          body.annualParcels !== undefined && body.annualParcels !== null && String(body.annualParcels) !== ''
+            ? Number(body.annualParcels)
+            : null,
+        annualUnits:
+          body.annualUnits !== undefined && body.annualUnits !== null && String(body.annualUnits) !== ''
+            ? Number(body.annualUnits)
+            : null,
+        skuCount:
+          body.skuCount !== undefined && body.skuCount !== null && String(body.skuCount) !== ''
+            ? Number(body.skuCount)
+            : null,
+        notes: (body.notes || '').trim().slice(0, 400),
+        sourceName: (body.sourceName || 'Výroční zpráva / Case study').trim().slice(0, 160),
+        sourceUrl: srcUrl,
+        archiveId: null,
+        updatedAt: new Date().toISOString(),
+      };
+      await store.addClient(client);
+      const dashboard = await store.getDashboard();
+      res.status(201).json({ client, dashboard });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Nepodařilo se uložit klienta.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.patch('/api/clients/:id', async (req, res) => {
+    try {
+      const body = req.body as {
+        status?: 'active' | 'historical' | 'unverified';
+        untilDate?: string | null;
+        verificationNote?: string;
+      };
+      const updated = await store.updateClient(req.params.id, {
+        ...(body.status ? { status: body.status } : {}),
+        ...(body.untilDate !== undefined ? { untilDate: body.untilDate } : {}),
+        ...(typeof body.verificationNote === 'string'
+          ? { verificationNote: body.verificationNote.slice(0, 260) }
+          : {}),
+        lastVerifiedAt: new Date().toISOString(),
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Klient nebyl nalezen.' });
+        return;
+      }
+      const dashboard = await store.getDashboard();
+      res.json({ client: updated, dashboard });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Úprava klienta selhala.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.delete('/api/clients/:id', async (req, res) => {
+    try {
+      const reason =
+        typeof req.query.reason === 'string' && req.query.reason.trim()
+          ? req.query.reason.trim().slice(0, 200)
+          : 'Odebráno uživatelem (neaktuální / vlastní sklad)';
+      const ok = await store.deleteClient(req.params.id, reason);
+      if (!ok) {
+        res.status(404).json({ error: 'Klient nebyl nalezen.' });
+        return;
+      }
+      const dashboard = await store.getDashboard();
+      res.json({ ok: true, dashboard });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Odebrání klienta selhalo.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/clients/verify', async (req, res) => {
+    try {
+      const body = req.body as { providerId?: string };
+      const result = await verifyClientsWithAI(
+        typeof body.providerId === 'string' && body.providerId.trim()
+          ? body.providerId.trim()
+          : undefined,
+      );
+      const dashboard = await store.getDashboard();
+      res.json({ result, dashboard });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Ověření klientů selhalo.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/clients/discover', async (req, res) => {
+    try {
+      const body = req.body as { providerId?: string };
+      const result = await discoverVerifiedClientsWithAI(
+        typeof body.providerId === 'string' && body.providerId.trim()
+          ? body.providerId.trim()
+          : undefined,
+      );
+      const dashboard = await store.getDashboard();
+      res.json({ result, dashboard });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Dohledání ověřených klientů selhalo.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/financials', async (req, res) => {
+    try {
+      const body = req.body as Partial<FinancialReport>;
+      if (!body.providerId || !body.fiscalYear || body.revenueEurM === undefined) {
+        res.status(400).json({ error: 'Vyplňte operátora, fiskální rok a obrat v mil. EUR.' });
+        return;
+      }
+      const srcUrl = body.sourceUrl?.trim() || 'https://or.justice.cz';
+      await validateSafePublicUrl(srcUrl);
+
+      const report: FinancialReport = {
+        id: `fin_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
+        providerId: body.providerId,
+        fiscalYear: Number(body.fiscalYear),
+        revenueEurM: Number(body.revenueEurM),
+        ebitdaEurM: body.ebitdaEurM !== undefined && body.ebitdaEurM !== null ? Number(body.ebitdaEurM) : null,
+        netProfitEurM:
+          body.netProfitEurM !== undefined && body.netProfitEurM !== null
+            ? Number(body.netProfitEurM)
+            : null,
+        yoyGrowthPct:
+          body.yoyGrowthPct !== undefined && body.yoyGrowthPct !== null
+            ? Number(body.yoyGrowthPct)
+            : null,
+        employees: body.employees !== undefined && body.employees !== null ? Number(body.employees) : null,
+        annualParcelsM:
+          body.annualParcelsM !== undefined && body.annualParcelsM !== null
+            ? Number(body.annualParcelsM)
+            : null,
+        reportTitle: (body.reportTitle || `Výroční zpráva ${body.fiscalYear}`).trim().slice(0, 240),
+        sourceName: (body.sourceName || 'Obchodní rejstřík').trim().slice(0, 160),
+        sourceUrl: srcUrl,
+        archiveId: null,
+        updatedAt: new Date().toISOString(),
+      };
+
+      await store.addFinancial(report);
+      const dashboard = await store.getDashboard();
+      res.status(201).json({ report, dashboard });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Nepodařilo se uložit finanční výsledek.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/prices/update', async (req, res) => {
+    try {
+      const body = req.body as {
+        providerId?: string;
+        serviceType?: ServicePrice['serviceType'];
+        priceEur?: number;
+        sourceUrl?: string;
+        sourceName?: string;
+      };
+      if (!body.providerId || !body.serviceType || typeof body.priceEur !== 'number' || body.priceEur < 0) {
+        res.status(400).json({ error: 'Neplatné parametry pro aktualizaci ceny.' });
+        return;
+      }
+      const srcUrl = body.sourceUrl?.trim() || 'https://www.skladon.cz';
+      await validateSafePublicUrl(srcUrl);
+      const updated = await store.updatePrice(
+        body.providerId,
+        body.serviceType,
+        body.priceEur,
+        srcUrl,
+        body.sourceName?.trim() || 'Aktualizovaný ceník',
+        null,
+      );
+      if (!updated) {
+        res.status(404).json({ error: 'Cenová položka nebyla nalezena.' });
+        return;
+      }
+      const dashboard = await store.getDashboard();
+      res.json({ price: updated, dashboard });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Aktualizace ceny selhala.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/shipping', async (req, res) => {
+    try {
+      const body = req.body as Partial<ShippingRate>;
+      if (
+        !body.providerId ||
+        !body.destinationCountry?.trim() ||
+        !body.carrier?.trim() ||
+        body.priceUpTo1kgEur === undefined ||
+        body.priceUpTo2kgEur === undefined
+      ) {
+        res.status(400).json({
+          error: 'Vyplňte operátora, cílovou zemi, přepravce a ceny alespoň pro 1 kg a 2 kg.',
+        });
+        return;
+      }
+
+      const p1 = Number(body.priceUpTo1kgEur);
+      const p2 = Number(body.priceUpTo2kgEur);
+      const p5 =
+        body.priceUpTo5kgEur !== undefined && String(body.priceUpTo5kgEur) !== ''
+          ? Number(body.priceUpTo5kgEur)
+          : Number((p2 * 1.2).toFixed(2));
+      const p10 =
+        body.priceUpTo10kgEur !== undefined && String(body.priceUpTo10kgEur) !== ''
+          ? Number(body.priceUpTo10kgEur)
+          : Number((p5 * 1.28).toFixed(2));
+      const fuel =
+        body.fuelSurchargePct !== undefined && String(body.fuelSurchargePct) !== ''
+          ? Number(body.fuelSurchargePct)
+          : 5.0;
+      const cod =
+        body.codFeeEur !== undefined && body.codFeeEur !== null && String(body.codFeeEur) !== ''
+          ? Number(body.codFeeEur)
+          : null;
+
+      if (
+        !Number.isFinite(p1) ||
+        p1 < 0 ||
+        !Number.isFinite(p2) ||
+        p2 < 0 ||
+        !Number.isFinite(p5) ||
+        p5 < 0 ||
+        !Number.isFinite(p10) ||
+        p10 < 0 ||
+        !Number.isFinite(fuel) ||
+        fuel < 0 ||
+        (cod !== null && (!Number.isFinite(cod) || cod < 0))
+      ) {
+        res.status(400).json({ error: 'Ceny, dobírka i palivový příplatek musí být nezáporná čísla.' });
+        return;
+      }
+
+      const srcUrl = body.sourceUrl?.trim() || 'https://www.skladon.cz/cenik-fulfillmentu';
+      await validateSafePublicUrl(srcUrl);
+
+      const destCode = body.destinationCountry.trim().toUpperCase().slice(0, 4);
+      const destLabel = (body.destinationLabel || destCode).trim().slice(0, 80);
+
+      const rate: ShippingRate = {
+        id: `shp_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
+        providerId: body.providerId,
+        destinationCountry: destCode,
+        destinationLabel: destLabel,
+        carrier: body.carrier.trim().slice(0, 120),
+        deliveryType: body.deliveryType === 'pudo' ? 'pudo' : 'home',
+        priceUpTo1kgEur: Number(p1.toFixed(2)),
+        priceUpTo2kgEur: Number(p2.toFixed(2)),
+        priceUpTo5kgEur: Number(p5.toFixed(2)),
+        priceUpTo10kgEur: Number(p10.toFixed(2)),
+        codFeeEur: cod !== null ? Number(cod.toFixed(2)) : null,
+        fuelSurchargePct: Number(fuel.toFixed(2)),
+        transitDays: (body.transitDays || 'D+1–2').trim().slice(0, 40),
+        notes: (body.notes || '').trim().slice(0, 320),
+        sourceName: (body.sourceName || 'Ručně zadaný tarif dopravy').trim().slice(0, 160),
+        sourceUrl: srcUrl,
+        archiveId: null,
+        updatedAt: new Date().toISOString(),
+      };
+
+      const saved = await store.addOrUpdateShippingRate(rate);
+      const dashboard = await store.getDashboard();
+      res.status(201).json({ rate: saved, dashboard });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Uložení tarifu dopravy selhalo.';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/shipping/research', async (req, res) => {
+    try {
+      const body = req.body as {
+        destinationCountry?: string;
+        carrier?: string;
+        providerId?: string;
+      };
+      const result = await researchShippingRatesWithAI({
+        destinationCountry:
+          typeof body.destinationCountry === 'string' && body.destinationCountry.trim()
+            ? body.destinationCountry.trim()
+            : 'DE',
+        carrier: typeof body.carrier === 'string' && body.carrier.trim() ? body.carrier.trim() : undefined,
+        providerId:
+          typeof body.providerId === 'string' && body.providerId.trim()
+            ? body.providerId.trim()
+            : undefined,
+      });
+      const dashboard = await store.getDashboard();
+      res.json({ result, dashboard });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'AI dohledání tarifů dopravy selhalo.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.get('/api/archives/:id/content', async (req, res) => {
+    try {
+      const snap = await store.getArchiveById(req.params.id);
+      if (!snap) {
+        res.status(404).json({ error: 'Archivovaný záznam nebyl nalezen.' });
+        return;
+      }
+      const rawLang = String(req.query.lang || 'original').toLowerCase();
+      const requestedVariant: ArchiveVariantKey =
+        rawLang === 'cs' || rawLang === 'en' ? rawLang : 'original';
+      const { content, fileName, resolvedVariant } = await readArchiveVariant(
+        snap,
+        requestedVariant,
+      );
+      res.json({ snapshot: snap, content, activeVariant: resolvedVariant, fileName });
+    } catch (err) {
+      console.error('GET /api/archives/:id/content error:', err);
+      res.status(500).json({ error: 'Nepodařilo se načíst archivovaný obsah.' });
+    }
+  });
+
+  app.get('/api/archives/:id/download', async (req, res) => {
+    try {
+      const snap = await store.getArchiveById(req.params.id);
+      if (!snap) {
+        res.status(404).json({ error: 'Archivovaný soubor nebyl nalezen.' });
+        return;
+      }
+      const rawLang = String(req.query.lang || 'original').toLowerCase();
+      const requestedVariant: ArchiveVariantKey =
+        rawLang === 'cs' || rawLang === 'en' ? rawLang : 'original';
+      const { content, fileName, resolvedVariant } = await readArchiveVariant(
+        snap,
+        requestedVariant,
+      );
+      res.setHeader(
+        'Content-Type',
+        resolvedVariant === 'original'
+          ? snap.contentType || 'text/plain; charset=utf-8'
+          : 'text/plain; charset=utf-8',
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+      res.send(content);
+    } catch (err) {
+      console.error('GET /api/archives/:id/download error:', err);
+      res.status(500).json({ error: 'Chyba při stahování archivního souboru.' });
+    }
+  });
+
+  app.post('/api/archives/:id/translate', async (req, res) => {
+    try {
+      const snap = await store.getArchiveById(req.params.id);
+      if (!snap) {
+        res.status(404).json({ error: 'Archivovaný záznam nebyl nalezen.' });
+        return;
+      }
+      const updated = await ensureSnapshotVariants(snap, undefined, { forceAi: true });
+      await store.addArchive(updated);
+      const dashboard = await store.getDashboard();
+      res.json({ snapshot: updated, dashboard });
+    } catch (err) {
+      console.error('POST /api/archives/:id/translate error:', err);
+      const message =
+        err instanceof Error ? err.message : 'Nepodařilo se vygenerovat jazykové mutace archivu.';
+      res.status(500).json({ error: message });
+    }
+  });
+
+  app.post('/api/reports/generate', async (req, res) => {
+    try {
+      const body = (req.body || {}) as { lang?: string };
+      const lang: AppLanguage = body.lang === 'en' ? 'en' : 'cs';
+      const report = await generateWeeklyPdfReport('manual', lang);
+      const dashboard = await store.getDashboard();
+      res.status(201).json({ report, dashboard });
+    } catch (err) {
+      console.error('POST /api/reports/generate error:', err);
+      res.status(500).json({ error: 'Nepodařilo se vygenerovat týdenní PDF shrnutí.' });
+    }
+  });
+
+  app.get('/api/reports/:id/download', async (req, res) => {
+    try {
+      const report = await store.getWeeklyReportById(req.params.id);
+      if (!report) {
+        res.status(404).json({ error: 'Týdenní PDF report nebyl nalezen.' });
+        return;
+      }
+      const filePath = await getReportFilePath(report.fileName);
+      if (!fs.existsSync(filePath)) {
+        res.status(404).json({ error: 'PDF soubor na disku chybí.' });
+        return;
+      }
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${report.fileName}"`);
+      fs.createReadStream(filePath).pipe(res);
+    } catch (err) {
+      console.error('GET /api/reports/:id/download error:', err);
+      res.status(500).json({ error: 'Chyba při stahování PDF reportu.' });
+    }
+  });
+
+  app.get('/api/schema.sql', (_req, res) => {
+    const sqlPath = getSchemaSqlPath();
+    if (!fs.existsSync(sqlPath)) {
+      res.status(404).json({ error: 'SQL schéma nebylo nalezeno.' });
+      return;
+    }
+    res.setHeader('Content-Type', 'text/sql; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="fulfillradar_mariadb_schema.sql"');
+    fs.createReadStream(sqlPath).pipe(res);
+  });
+
+  if (process.env.NODE_ENV === 'production') {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`[FulfillRadar EU] Server listening on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});
