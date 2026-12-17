@@ -25,6 +25,7 @@ import {
   discoverVerifiedClientsWithAI,
   researchAndAddProvider,
   researchShippingRatesWithAI,
+  resolveOfficialCompanyName,
   runAgentSync,
   runSearchDiscovery,
   verifyClientsWithAI,
@@ -727,6 +728,54 @@ async function startServer() {
     }
   });
 
+  app.patch('/api/providers/:id', async (req, res) => {
+    try {
+      const body = (req.body || {}) as {
+        name?: string;
+        autoDetectName?: boolean;
+      };
+      const detail = await store.getProviderDetail(req.params.id);
+      if (!detail) {
+        res.status(404).json({ error: 'Operátor nebyl nalezen.' });
+        return;
+      }
+
+      let targetName = typeof body.name === 'string' ? body.name.trim().slice(0, 120) : '';
+      let autoDetected = false;
+
+      if (body.autoDetectName) {
+        const resolved = await resolveOfficialCompanyName({
+          websiteUrl: detail.provider.websiteUrl,
+          hintName: detail.provider.name,
+        });
+        targetName = resolved.officialName;
+        autoDetected = true;
+      }
+
+      if (!targetName || targetName.length < 2) {
+        res.status(400).json({ error: 'Zadejte platný název operátora (alespoň 2 znaky).' });
+        return;
+      }
+
+      const updated = await store.updateProvider(req.params.id, { name: targetName });
+      if (!updated) {
+        res.status(404).json({ error: 'Operátor nebyl nalezen.' });
+        return;
+      }
+
+      const dashboard = await store.getOverview();
+      res.json({
+        provider: updated.provider,
+        previousName: updated.previousName,
+        autoDetected,
+        dashboard,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Úprava operátora selhala.';
+      res.status(400).json({ error: message });
+    }
+  });
+
   app.post('/api/providers/research', async (req, res) => {
     try {
       const { name, country, websiteUrl } = req.body as {
@@ -734,13 +783,13 @@ async function startServer() {
         country?: string;
         websiteUrl?: string;
       };
-      if (!name?.trim() || !websiteUrl?.trim()) {
-        res.status(400).json({ error: 'Vyplňte název operátora a platnou URL webu.' });
+      if (!websiteUrl?.trim()) {
+        res.status(400).json({ error: 'Vyplňte platnou URL webu operátora.' });
         return;
       }
       await validateSafePublicUrl(websiteUrl.trim());
       const out = await researchAndAddProvider({
-        name: name.trim().slice(0, 120),
+        name: name?.trim() ? name.trim().slice(0, 120) : undefined,
         country: country?.trim() ? country.trim().slice(0, 80) : undefined,
         websiteUrl: websiteUrl.trim(),
       });

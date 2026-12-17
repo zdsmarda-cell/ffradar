@@ -412,7 +412,7 @@ export default function App() {
   };
 
   const handleResearchProvider = async (payload: {
-    name: string;
+    name?: string;
     country?: string;
     websiteUrl: string;
   }) => {
@@ -1059,6 +1059,10 @@ export default function App() {
         onOpenArchive={setSelectedArchiveId}
         onSyncProvider={(providerId) => handleGlobalSync({ providerId })}
         onUpdatePrice={handleUpdatePrice}
+        onProviderUpdated={() => {
+          void loadOverview();
+          void loadTabData(activeTab);
+        }}
         syncing={syncing}
       />
 

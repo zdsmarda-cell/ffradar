@@ -2368,6 +2368,90 @@ class FulfillmentStore implements AuthPersistenceAdapter {
     return provider;
   }
 
+  async updateProvider(
+    providerId: string,
+    patch: {
+      name?: string;
+      websiteUrl?: string;
+      hqCity?: string;
+      country?: string;
+    },
+  ): Promise<{ provider: Provider; previousName: string } | null> {
+    await this.ensureDbStateSyncedForMutation();
+    const provider = this.state.providers.find((p) => p.id === providerId);
+    if (!provider) return null;
+
+    const previousName = provider.name;
+    const now = new Date().toISOString();
+    let changed = false;
+
+    const nextName = patch.name?.trim().slice(0, 120);
+    if (nextName && nextName !== provider.name) {
+      provider.name = nextName;
+      changed = true;
+    }
+    if (patch.websiteUrl?.trim() && patch.websiteUrl.trim() !== provider.websiteUrl) {
+      provider.websiteUrl = patch.websiteUrl.trim();
+      changed = true;
+    }
+    if (patch.hqCity?.trim() && patch.hqCity.trim() !== provider.hqCity) {
+      provider.hqCity = patch.hqCity.trim().slice(0, 100);
+      changed = true;
+    }
+    if (patch.country?.trim() && patch.country.trim() !== provider.country) {
+      provider.country = patch.country.trim().slice(0, 80);
+      changed = true;
+    }
+
+    if (!changed) {
+      return { provider, previousName };
+    }
+
+    provider.updatedAt = now;
+    await this.upsertProviderSql(provider);
+
+    if (nextName && nextName !== previousName) {
+      for (const s of this.state.sources) {
+        if (s.providerId === providerId) {
+          s.providerName = nextName;
+        }
+      }
+      for (const n of this.state.news) {
+        if (n.providerId === providerId) {
+          n.providerName = nextName;
+        }
+      }
+      if (this.pool) {
+        await this.pool.query(
+          'UPDATE monitored_sources SET provider_name = ? WHERE provider_id = ?',
+          [nextName, providerId],
+        );
+        await this.pool.query(
+          'UPDATE news_items SET provider_name = ? WHERE provider_id = ?',
+          [nextName, providerId],
+        );
+        this.invalidateCache();
+      }
+      await this.recordChange({
+        entityType: 'provider',
+        entityId: provider.id,
+        providerId: provider.id,
+        providerName: nextName,
+        action: 'updated',
+        fieldName: 'name',
+        oldValue: previousName,
+        newValue: nextName,
+        summary: `Název operátora upraven z „${previousName}“ na „${nextName}“.`,
+        sourceUrl: provider.websiteUrl,
+        archiveId: provider.archiveId,
+      });
+    } else {
+      await this.persistLocalIfNeeded();
+    }
+
+    return { provider, previousName };
+  }
+
   async addMonitoredSource(source: MonitoredSource): Promise<MonitoredSource> {
     await this.ensureDbStateSyncedForMutation();
     this.state.sources.unshift(source);

@@ -23,6 +23,7 @@ import {
   runFullOperatorResearch,
 } from './deepResearchService.ts';
 import { searchMultipleEnginesAndVerify } from './multiEngineSearch.ts';
+import { detectOfficialCompanyNameFromWeb } from './operatorCrawler.ts';
 
 let cachedClient: GoogleGenAI | null = null;
 
@@ -1297,25 +1298,78 @@ export async function runAgentSync(options?: {
   };
 }
 
+export async function resolveOfficialCompanyName(params: {
+  websiteUrl: string;
+  hintName?: string;
+}): Promise<{ officialName: string; source: 'ai' | 'website' | 'hint' }> {
+  const webName = await detectOfficialCompanyNameFromWeb(params.websiteUrl);
+  const ai = getGeminiClient();
+
+  if (ai) {
+    try {
+      const interaction = await ai.interactions.create({
+        model: 'gemini-4-hydrogen',
+        tools: [{ type: 'google_search' }],
+        store: false,
+        system_instruction:
+          'Zjisti přesný oficiální obchodní / značkový název fulfillmentové / logistické společnosti podle její webové domény. Oprav případné překlepy uživatele. Vrať výhradně validní JSON.',
+        input: [
+          `Webová adresa: ${params.websiteUrl}`,
+          webName ? `Název zjištěný z metadat webu: "${webName}"` : '',
+          params.hintName ? `Uživatelský návrh (může obsahovat překlep): "${params.hintName}"` : '',
+          'Vrať striktní JSON: { "officialName": "Přesný oficiální název značky / společnosti" }',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      });
+      const parsed = parseJsonFromText<{ officialName?: string }>(interaction.output_text);
+      const aiName = parsed?.officialName?.trim().slice(0, 120);
+      if (aiName && aiName.length >= 2) {
+        return { officialName: aiName, source: 'ai' };
+      }
+    } catch (err) {
+      console.warn('[Agent] Official name AI lookup warning:', err);
+    }
+  }
+
+  if (webName && webName.trim().length >= 2) {
+    return { officialName: webName.trim().slice(0, 120), source: 'website' };
+  }
+
+  return {
+    officialName: (params.hintName || 'Neznámý operátor').trim().slice(0, 120),
+    source: 'hint',
+  };
+}
+
 export async function researchAndAddProvider(params: {
-  name: string;
+  name?: string;
   country?: string;
   websiteUrl: string;
 }): Promise<{ provider: Provider; message: string }> {
   const ai = getGeminiClient();
   const now = new Date().toISOString();
   const id = `prov_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
+  const submittedName = (params.name || '').trim().slice(0, 120);
 
-  const { snapshot, plainText } = await fetchAndArchiveUrl(
-    params.websiteUrl,
-    `${params.name} — Web a ceník`,
-    `Operátor: ${params.name}\nWeb: ${params.websiteUrl}`,
-  );
+  const [archiveResult, webBrandName] = await Promise.all([
+    fetchAndArchiveUrl(
+      params.websiteUrl,
+      `${submittedName || params.websiteUrl} — Web a ceník`,
+      `Operátor: ${submittedName || params.websiteUrl}\nWeb: ${params.websiteUrl}`,
+    ),
+    detectOfficialCompanyNameFromWeb(params.websiteUrl),
+  ]);
+
+  const { snapshot, plainText } = archiveResult;
   await store.addArchive(snapshot);
+
+  // Automatically prefer the verified brand name from the website over a misspelled user input
+  let resolvedName = (webBrandName || submittedName || 'Nový operátor').trim().slice(0, 120);
 
   let detectedCountry = detectCountryFromWebContent({
     url: params.websiteUrl,
-    title: snapshot.title || params.name,
+    title: snapshot.title || resolvedName,
     text: plainText,
     language: snapshot.originalLanguage,
     providerCountry: params.country || null,
@@ -1328,7 +1382,7 @@ export async function researchAndAddProvider(params: {
   let minOrdersMonthly = 500;
   let slaCutoff = '15:00 CET';
   let integrations = ['Shopify', 'WooCommerce', 'REST API'];
-  let summary = `Evropský fulfillment operátor ${params.name} (${detectedCountry.nameCs}).`;
+  let summary = `Evropský fulfillment operátor ${resolvedName} (${detectedCountry.nameCs}).`;
   let priceNums = {
     inbound: 11.5,
     storage_pallet: 13.0,
@@ -1355,12 +1409,15 @@ export async function researchAndAddProvider(params: {
         tools: [{ type: 'google_search' }],
         store: false,
         system_instruction:
-          'Jsi expert na evropský 3PL a e-commerce fulfillment. Použij Google Search pro reálná data o operátorovi, automaticky urči zemi jeho sídla (ISO alpha-2 kód i český název) a vrať čistý JSON v češtině.',
+          'Jsi expert na evropský 3PL a e-commerce fulfillment. Použij Google Search pro reálná data o operátorovi, vždy urči jeho přesný oficiální obchodní/značkový název (oprav případné překlepy ze vstupu uživatele), automaticky urči zemi jeho sídla (ISO alpha-2 kód i český název) a vrať čistý JSON v češtině.',
         input: [
-          `Analyzuj evropského fulfillment operátora "${params.name}" (web ${params.websiteUrl}).`,
+          `Analyzuj evropského fulfillment operátora na webu ${params.websiteUrl}.`,
+          submittedName ? `Uživatelský vstup názvu (může obsahovat překlep): "${submittedName}"` : '',
+          webBrandName ? `Název vyčtený z metadat webu: "${webBrandName}"` : '',
           `Výňatek z webu: ${plainText.slice(0, 1800)}`,
           'Vrať JSON:',
           '{',
+          '  "officialName": "Přesný oficiální obchodní / značkový název společnosti (např. Skladon, FHB Group, Byrds)",',
           '  "country": "ISO kód nebo název země sídla (např. DE, CZ, NL, PL, FR)",',
           '  "hqCity": "město sídla",',
           '  "countriesServed": ["CZ", "DE", ...],',
@@ -1373,10 +1430,13 @@ export async function researchAndAddProvider(params: {
           '  "prices": { "inbound": 11.5, "storage_pallet": 13.0, "storage_shelf": 4.5, "pick_pack_base": 1.65, "pick_pack_extra": 0.32, "packaging": 0.38, "shipping_eu": 4.5, "returns": 2.2 },',
           '  "hiddenFees": [{ "feeName": "...", "category": "...", "estimatedEur": "...", "billingTrigger": "...", "severity": "medium", "notes": "..." }]',
           '}',
-        ].join('\n'),
+        ]
+          .filter(Boolean)
+          .join('\n'),
       });
 
       const parsed = parseJsonFromText<{
+        officialName?: string;
         country?: string;
         hqCity?: string;
         countriesServed?: string[];
@@ -1391,6 +1451,9 @@ export async function researchAndAddProvider(params: {
       }>(interaction.output_text);
 
       if (parsed) {
+        if (parsed.officialName?.trim() && parsed.officialName.trim().length >= 2) {
+          resolvedName = parsed.officialName.trim().slice(0, 120);
+        }
         if (parsed.country?.trim()) {
           const aiCountry = normalizeCountryToCodebook(parsed.country, 'EU');
           if (aiCountry.code !== 'EU' && aiCountry.code !== 'GLOBAL') {
@@ -1432,7 +1495,7 @@ export async function researchAndAddProvider(params: {
 
   const provider: Provider = {
     id,
-    name: params.name,
+    name: resolvedName,
     country: detectedCountry.nameCs,
     hqCity,
     websiteUrl: params.websiteUrl,
@@ -1444,7 +1507,7 @@ export async function researchAndAddProvider(params: {
     integrations,
     summary,
     sourceUrl: params.websiteUrl,
-    sourceName: `${params.name} — Web`,
+    sourceName: `${resolvedName} — Web`,
     archiveId: snapshot.id,
     updatedAt: now,
   };
@@ -1469,7 +1532,7 @@ export async function researchAndAddProvider(params: {
     priceEur,
     notes: 'Extrahováno agentem z veřejných zdrojů.',
     sourceUrl: params.websiteUrl,
-    sourceName: `${params.name} — Web`,
+    sourceName: `${resolvedName} — Web`,
     archiveId: snapshot.id,
     updatedAt: now,
   }));
@@ -1488,7 +1551,7 @@ export async function researchAndAddProvider(params: {
         severity: hf.severity || 'medium',
         notes: hf.notes || '',
         sourceUrl: params.websiteUrl,
-        sourceName: `${params.name} — Web`,
+        sourceName: `${resolvedName} — Web`,
         archiveId: snapshot.id,
         updatedAt: now,
       },
@@ -1524,9 +1587,16 @@ export async function researchAndAddProvider(params: {
     console.warn(`[Agent] Post-onboarding deep research warning for ${provider.name}:`, err);
   }
 
+  const renamedNote =
+    submittedName && submittedName.toLowerCase() !== resolvedName.toLowerCase()
+      ? ` (název automaticky opraven z „${submittedName}“ podle oficiálního webu)`
+      : !submittedName
+        ? ' (oficiální název automaticky dotažen z webu)'
+        : '';
+
   return {
     provider,
-    message: `Operátor ${provider.name} (${detectedCountry.regionLabel}) byl přidán, archivován a zařazen do průběžného monitoringu.${deepMsg}`,
+    message: `Operátor ${provider.name}${renamedNote} (${detectedCountry.regionLabel}) byl přidán, archivován a zařazen do průběžného monitoringu.${deepMsg}`,
   };
 }
 

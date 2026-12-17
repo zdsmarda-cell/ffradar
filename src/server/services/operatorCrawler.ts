@@ -7,6 +7,7 @@ export interface CrawledSocialLink {
 
 export interface OperatorWebsiteDiscovery {
   homepageUrl: string;
+  canonicalName: string | null;
   homepageText: string;
   pricingUrls: string[];
   pricingText: string;
@@ -16,6 +17,184 @@ export interface OperatorWebsiteDiscovery {
   socialLinks: CrawledSocialLink[];
   emails: string[];
   phones: string[];
+}
+
+const GENERIC_TITLE_SEGMENTS = new Set([
+  'home',
+  'homepage',
+  'úvod',
+  'uvod',
+  'domů',
+  'domu',
+  'startseite',
+  'accueil',
+  'inicio',
+  'fulfillment',
+  'e-commerce fulfillment',
+  'ecommerce fulfillment',
+  '3pl',
+  'logistics',
+  'logistika',
+  'pricing',
+  'ceník',
+  'cenik',
+  'preise',
+  'tarifs',
+  'contact',
+  'kontakt',
+  'about',
+  'about us',
+  'o nás',
+  'o nas',
+]);
+
+function decodeBasicHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function cleanCandidateBrand(raw: string): string | null {
+  const cleaned = decodeBasicHtmlEntities(raw)
+    .replace(/\s*[-–—|•·:]\s*$/, '')
+    .replace(/^\s*[-–—|•·:]\s*/, '')
+    .trim();
+  if (cleaned.length < 2 || cleaned.length > 80) return null;
+  if (/^https?:\/\//i.test(cleaned)) return null;
+  if (GENERIC_TITLE_SEGMENTS.has(cleaned.toLowerCase())) return null;
+  // Avoid marketing slogans with too many words
+  if (cleaned.split(/\s+/).length > 6) return null;
+  return cleaned;
+}
+
+function getDomainRootLabel(rawUrl: string): string | null {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase().replace(/^www\./, '');
+    const parts = host.split('.').filter(Boolean);
+    if (parts.length < 2) return null;
+    const root = parts.length >= 3 && parts[parts.length - 2] === 'co' ? parts[parts.length - 3] : parts[0];
+    if (!root || root.length < 2) return null;
+    return root
+      .split(/[-_]+/)
+      .filter(Boolean)
+      .map((seg) => seg.charAt(0).toUpperCase() + seg.slice(1))
+      .join(' ');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extracts the official company/brand name from website HTML metadata:
+ * 1. JSON-LD Organization / Corporation / LocalBusiness / WebSite name
+ * 2. OpenGraph og:site_name / application-name
+ * 3. Cleaned brand segment of <title> (matched against domain root when possible)
+ * 4. Capitalized root domain fallback
+ */
+export function extractCanonicalCompanyNameFromHtml(html: string, rawUrl: string): string | null {
+  const domainRoot = getDomainRootLabel(rawUrl);
+  const domainCompact = (domainRoot || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  // 1. JSON-LD structured data (Organization / Corporation / WebSite)
+  const jsonLdRegex = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let match: RegExpExecArray | null;
+  const orgCandidates: string[] = [];
+  const siteCandidates: string[] = [];
+
+  const collectFromLdNode = (node: unknown) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) collectFromLdNode(item);
+      return;
+    }
+    const obj = node as Record<string, unknown>;
+    if (Array.isArray(obj['@graph'])) {
+      collectFromLdNode(obj['@graph']);
+    }
+    const rawType = obj['@type'];
+    const types = Array.isArray(rawType) ? rawType.map(String) : rawType ? [String(rawType)] : [];
+    const nameVal = typeof obj.name === 'string' ? cleanCandidateBrand(obj.name) : null;
+    if (nameVal) {
+      if (types.some((t) => /Organization|Corporation|LocalBusiness|Brand/i.test(t))) {
+        orgCandidates.push(nameVal);
+      } else if (types.some((t) => /WebSite/i.test(t))) {
+        siteCandidates.push(nameVal);
+      }
+    }
+  };
+
+  while ((match = jsonLdRegex.exec(html)) !== null) {
+    try {
+      const parsed = JSON.parse(match[1].trim());
+      collectFromLdNode(parsed);
+    } catch {
+      // ignore malformed JSON-LD blocks
+    }
+  }
+
+  if (orgCandidates.length > 0) {
+    const exactDomainMatch = orgCandidates.find((c) =>
+      domainCompact && c.toLowerCase().replace(/[^a-z0-9]/g, '').includes(domainCompact),
+    );
+    return exactDomainMatch || orgCandidates[0];
+  }
+
+  // 2. Meta og:site_name or application-name
+  const metaPatterns = [
+    /<meta[^>]+property=["']og:site_name["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:site_name["']/i,
+    /<meta[^>]+name=["']application-name["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']application-name["']/i,
+  ];
+  for (const re of metaPatterns) {
+    const m = html.match(re);
+    if (m?.[1]) {
+      const cleaned = cleanCandidateBrand(m[1]);
+      if (cleaned) return cleaned;
+    }
+  }
+
+  if (siteCandidates.length > 0) {
+    return siteCandidates[0];
+  }
+
+  // 3. <title> brand segment
+  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  if (titleMatch?.[1]) {
+    const rawTitle = decodeBasicHtmlEntities(titleMatch[1]);
+    const segments = rawTitle
+      .split(/\s*(?:\||–|—| - |: |•)\s*/)
+      .map((s) => cleanCandidateBrand(s))
+      .filter((s): s is string => Boolean(s));
+
+    if (segments.length > 0) {
+      if (domainCompact) {
+        const domainAligned = segments.find((seg) => {
+          const compact = seg.toLowerCase().replace(/[^a-z0-9]/g, '');
+          return compact.includes(domainCompact) || domainCompact.includes(compact);
+        });
+        if (domainAligned) return domainAligned;
+      }
+      // Prefer shortest clean brand segment (brands usually appear at start or end as 1-3 words)
+      const sorted = [...segments].sort((a, b) => a.length - b.length);
+      return sorted[0];
+    }
+  }
+
+  return domainRoot;
+}
+
+/**
+ * Safely fetches a website homepage and returns the canonical company/brand name if detected.
+ */
+export async function detectOfficialCompanyNameFromWeb(rawUrl: string): Promise<string | null> {
+  const page = await fetchHtmlSafe(rawUrl);
+  if (!page) return getDomainRootLabel(rawUrl);
+  return extractCanonicalCompanyNameFromHtml(page.html, page.url) || getDomainRootLabel(page.url);
 }
 
 const MAX_HTML_BYTES = 1_500_000;
@@ -145,6 +324,7 @@ function classifySocialUrl(rawUrl: string): CrawledSocialLink | null {
 export async function crawlOperatorWebsite(homepageUrl: string): Promise<OperatorWebsiteDiscovery> {
   const empty: OperatorWebsiteDiscovery = {
     homepageUrl,
+    canonicalName: getDomainRootLabel(homepageUrl),
     homepageText: '',
     pricingUrls: [],
     pricingText: '',
@@ -158,6 +338,7 @@ export async function crawlOperatorWebsite(homepageUrl: string): Promise<Operato
 
   const home = await fetchHtmlSafe(homepageUrl);
   if (!home) return empty;
+  const canonicalName = extractCanonicalCompanyNameFromHtml(home.html, home.url);
 
   let baseHost = '';
   try {
@@ -226,6 +407,7 @@ export async function crawlOperatorWebsite(homepageUrl: string): Promise<Operato
 
   return {
     homepageUrl: home.url,
+    canonicalName,
     homepageText: home.text,
     pricingUrls,
     pricingText: pricingPage?.text || '',

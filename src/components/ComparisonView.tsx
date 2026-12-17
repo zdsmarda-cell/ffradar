@@ -10,7 +10,7 @@ interface ComparisonViewProps {
   data: DashboardPayload;
   onSelectProvider: (providerId: string) => void;
   onOpenArchive: (archiveId: string) => void;
-  onResearchProvider: (payload: { name: string; country?: string; websiteUrl: string }) => Promise<void>;
+  onResearchProvider: (payload: { name?: string; country?: string; websiteUrl: string }) => Promise<void>;
   busy: boolean;
 }
 
@@ -145,15 +145,15 @@ export function ComparisonView({
   const handleCreateProvider = async (e: React.FormEvent) => {
     e.preventDefault();
     setAddError(null);
-    if (!newName.trim() || !newUrl.trim()) {
+    if (!newUrl.trim()) {
       setAddError(
-        t('Vyplňte název operátora a URL webu.', 'Enter operator name and website URL.'),
+        t('Vyplňte URL webu operátora.', 'Enter operator website URL.'),
       );
       return;
     }
     try {
       await onResearchProvider({
-        name: newName.trim(),
+        name: newName.trim() || undefined,
         websiteUrl: newUrl.trim(),
       });
       setNewName('');
@@ -422,24 +422,28 @@ export function ComparisonView({
           >
             <div className="text-xs font-medium text-slate-800">
               {t(
-                'Agentická rešerše nového evropského fulfillmentu (automaticky určí zemi z webu podle jednotného číselníku a doplní ceník i poplatky)',
-                'Agentic research for a new European 3PL (auto-detects HQ country from web via unified codebook and extracts pricing & hidden fees)',
+                'Agentická rešerše nového evropského fulfillmentu (oficiální název společnosti i zemi sídla automaticky dotáhne a ověří z webu a doplní ceník i poplatky)',
+                'Agentic research for a new European 3PL (auto-fetches and verifies official company name and HQ country from the web, then extracts pricing & hidden fees)',
               )}
             </div>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               <input
-                type="text"
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                placeholder={t('Název operátora (např. ShipBob Europe)', 'Operator name (e.g. ShipBob Europe)')}
-                className="px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
-              />
-              <input
                 type="url"
+                required
                 value={newUrl}
                 onChange={(e) => setNewUrl(e.target.value)}
                 placeholder="https://www.operator.eu/pricing"
                 className="px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-md font-mono"
+              />
+              <input
+                type="text"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder={t(
+                  'Název operátora (volitelné — dotáhne se z webu)',
+                  'Operator name (optional — auto-fetched from web)',
+                )}
+                className="px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
               />
               <button
                 type="submit"

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, ChevronDown, ChevronUp, ExternalLink, FileDown, Pencil, RefreshCw, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp, ExternalLink, FileDown, Pencil, RefreshCw, Wand2, X } from 'lucide-react';
 import type { PriceListVersion, ProviderDetailPayload, ServicePrice } from '../types/fulfillment';
 import { useI18n } from '../i18n/I18nContext';
 import { authFetch, downloadAuthenticatedFile } from '../utils/api';
@@ -24,6 +24,7 @@ interface ProviderDetailDrawerProps {
     priceEur: number,
     sourceUrl: string,
   ) => Promise<void>;
+  onProviderUpdated?: () => void;
   syncing: boolean;
 }
 
@@ -33,6 +34,7 @@ export function ProviderDetailDrawer({
   onOpenArchive,
   onSyncProvider,
   onUpdatePrice,
+  onProviderUpdated,
   syncing,
 }: ProviderDetailDrawerProps) {
   const { lang, t } = useI18n();
@@ -42,6 +44,11 @@ export function ProviderDetailDrawer({
   const [editingPriceId, setEditingPriceId] = useState<string | null>(null);
   const [draftPrice, setDraftPrice] = useState<string>('');
   const [savingPrice, setSavingPrice] = useState(false);
+  const [editingName, setEditingName] = useState(false);
+  const [draftName, setDraftName] = useState('');
+  const [savingName, setSavingName] = useState(false);
+  const [detectingName, setDetectingName] = useState(false);
+  const [nameFeedback, setNameFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [downloadErr, setDownloadErr] = useState<string | null>(null);
   const [expandedVersionId, setExpandedVersionId] = useState<string | null>(null);
@@ -71,6 +78,8 @@ export function ProviderDetailDrawer({
   );
 
   useEffect(() => {
+    setEditingName(false);
+    setNameFeedback(null);
     if (!providerId) {
       setDetail(null);
       setError(null);
@@ -194,6 +203,91 @@ export function ProviderDetailDrawer({
     await loadDetail(provider.id);
   };
 
+  const handleSaveName = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    const cleaned = draftName.trim();
+    if (cleaned.length < 2) {
+      setNameFeedback({
+        type: 'err',
+        text: t('Název musí mít alespoň 2 znaky.', 'Name must be at least 2 characters.'),
+      });
+      return;
+    }
+    setSavingName(true);
+    setNameFeedback(null);
+    try {
+      const res = await authFetch(`/api/providers/${encodeURIComponent(provider.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: cleaned }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json.error || t('Uložení názvu selhalo.', 'Failed to update name.'));
+      }
+      setEditingName(false);
+      setNameFeedback({
+        type: 'ok',
+        text: t(`Název upraven na „${json.provider?.name || cleaned}“.`, `Name updated to "${json.provider?.name || cleaned}".`),
+      });
+      await loadDetail(provider.id);
+      onProviderUpdated?.();
+    } catch (err) {
+      setNameFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : t('Uložení názvu selhalo.', 'Failed to update name.'),
+      });
+    } finally {
+      setSavingName(false);
+    }
+  };
+
+  const handleAutoDetectName = async () => {
+    setDetectingName(true);
+    setNameFeedback(null);
+    try {
+      const res = await authFetch(`/api/providers/${encodeURIComponent(provider.id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoDetectName: true }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(
+          json.error || t('Automatické dotažení názvu z webu selhalo.', 'Auto-fetching official name failed.'),
+        );
+      }
+      const nextName = json.provider?.name || provider.name;
+      setEditingName(false);
+      setDraftName(nextName);
+      setNameFeedback({
+        type: 'ok',
+        text:
+          nextName !== json.previousName
+            ? t(
+                `Oficiální název dotažen z webu: „${nextName}“ (původně „${json.previousName}“).`,
+                `Official name fetched from web: "${nextName}" (previously "${json.previousName}").`,
+              )
+            : t(
+                `Ověřeno proti webu: „${nextName}“ odpovídá oficiálnímu názvu.`,
+                `Verified against website: "${nextName}" matches the official name.`,
+              ),
+      });
+      await loadDetail(provider.id);
+      onProviderUpdated?.();
+    } catch (err) {
+      setNameFeedback({
+        type: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : t('Automatické dotažení názvu z webu selhalo.', 'Auto-fetching official name failed.'),
+      });
+    } finally {
+      setDetectingName(false);
+    }
+  };
+
   return (
     <div
       className="fixed inset-0 z-40 flex justify-end bg-slate-950/35"
@@ -203,21 +297,92 @@ export function ProviderDetailDrawer({
     >
       <div className="w-full max-w-3xl bg-white h-full border-l border-slate-200 flex flex-col">
         <div className="flex items-start justify-between gap-4 px-6 py-5 border-b border-slate-200">
-          <div className="min-w-0">
-            <div className="flex items-center gap-3">
-              <h2 className="text-lg font-bold text-slate-900">{provider.name}</h2>
-              {isSafeHttpUrl(provider.websiteUrl) && (
-                <a
-                  href={provider.websiteUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 text-xs text-[#1D4ED8] hover:underline"
+          <div className="min-w-0 flex-1">
+            {editingName ? (
+              <form onSubmit={handleSaveName} className="flex flex-wrap items-center gap-1.5">
+                <input
+                  type="text"
+                  value={draftName}
+                  onChange={(e) => setDraftName(e.target.value)}
+                  maxLength={120}
+                  autoFocus
+                  className="px-2.5 py-1 text-sm font-semibold text-slate-900 border border-[#1D4ED8] rounded-md w-60 max-w-full focus:outline-none"
+                  aria-label={t('Upravit název společnosti', 'Edit company name')}
+                />
+                <button
+                  type="submit"
+                  disabled={savingName}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-50 rounded-md cursor-pointer"
                 >
-                  <span>{t('Web', 'Website')}</span>
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              )}
-            </div>
+                  <Check className="w-3.5 h-3.5" />
+                  <span>{t('Uložit', 'Save')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingName(false);
+                    setNameFeedback(null);
+                  }}
+                  className="px-2 py-1 text-xs text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md cursor-pointer"
+                >
+                  {t('Zrušit', 'Cancel')}
+                </button>
+              </form>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-lg font-bold text-slate-900">{provider.name}</h2>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDraftName(provider.name);
+                    setEditingName(true);
+                    setNameFeedback(null);
+                  }}
+                  className="p-1 text-slate-400 hover:text-slate-800 hover:bg-slate-100 rounded transition-colors cursor-pointer"
+                  title={t('Upravit název společnosti', 'Edit company name')}
+                  aria-label={t('Upravit název společnosti', 'Edit company name')}
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAutoDetectName}
+                  disabled={detectingName || savingName}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded transition-colors cursor-pointer"
+                  title={t(
+                    'Automaticky načíst oficiální název společnosti z jejího webu',
+                    'Automatically fetch official company name from its website',
+                  )}
+                >
+                  <Wand2 className={`w-3 h-3 text-[#1D4ED8] ${detectingName ? 'animate-pulse' : ''}`} />
+                  <span>
+                    {detectingName
+                      ? t('Dotahuji...', 'Fetching...')
+                      : t('Dotáhnout název z webu', 'Auto-fetch name')}
+                  </span>
+                </button>
+                {isSafeHttpUrl(provider.websiteUrl) && (
+                  <a
+                    href={provider.websiteUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 text-xs text-[#1D4ED8] hover:underline"
+                  >
+                    <span>{t('Web', 'Website')}</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+              </div>
+            )}
+            {nameFeedback && (
+              <p
+                className={`text-[11px] mt-1 ${
+                  nameFeedback.type === 'err' ? 'text-[#B91C1C]' : 'text-[#047857]'
+                }`}
+              >
+                {nameFeedback.text}
+              </p>
+            )}
             <p className="text-xs text-slate-500 mt-1">
               {provider.hqCity}, {provider.country} · {provider.warehouseCount}{' '}
               {t('skladů', 'warehouses')} ·{' '}
