@@ -4,7 +4,7 @@ import https from 'node:https';
 import path from 'node:path';
 import 'dotenv/config';
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
+import { MARIADB_SCHEMA_SQL } from './src/server/db/schemaSql.ts';
 import { store } from './src/server/db/store.ts';
 import {
   ensureSnapshotVariants,
@@ -842,22 +842,34 @@ async function startServer() {
 
   app.get('/api/schema.sql', (_req, res) => {
     const sqlPath = getSchemaSqlPath();
-    if (!fs.existsSync(sqlPath)) {
-      res.status(404).json({ error: 'SQL schéma nebylo nalezeno.' });
-      return;
-    }
     res.setHeader('Content-Type', 'text/sql; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="fulfillradar_mariadb_schema.sql"');
-    fs.createReadStream(sqlPath).pipe(res);
+    if (fs.existsSync(sqlPath)) {
+      fs.createReadStream(sqlPath).pipe(res);
+      return;
+    }
+    res.send(MARIADB_SCHEMA_SQL);
   });
 
   if (process.env.NODE_ENV === 'production') {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+    const distIndex = path.join(distDir, 'index.html');
+    if (fs.existsSync(distIndex)) {
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(distIndex);
+      });
+    } else {
+      app.get('/', (_req, res) => {
+        res.json({
+          service: 'FulfillRadar EU API',
+          status: 'ok',
+          dashboardEndpoint: '/api/dashboard',
+        });
+      });
+    }
   } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

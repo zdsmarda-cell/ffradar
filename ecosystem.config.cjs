@@ -1,23 +1,27 @@
 /**
  * PM2 ecosystem configuration for FulfillRadar EU.
  *
- * Usage on production server:
- *   npm install
- *   npm run build
- *   pm2 start ecosystem.config.cjs
- *   pm2 restart ecosystem.config.cjs
+ * Separate frontend/backend deployment:
+ *   1) Run `npm run build` in repo -> produces `dist/*` (frontend) and `server.mjs` (standalone backend)
+ *   2) Copy `dist/*` to Apache/frontend webroot
+ *   3) Copy `server.mjs`, `package.json`, `ecosystem.config.cjs`, `.env` to `/home/ffradar/backend/`
+ *      and run `npm install` + `pm2 start ecosystem.config.cjs` (or `pm2 restart ecosystem.config.cjs`)
  *
- * Secrets and runtime settings (DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, PORT,
- * APP_PORT, SSL_KEY_PATH, SSL_CERT_PATH, GEMINI_API_KEY) are loaded directly
- * from `.env` by `server.ts` via `dotenv/config`.
+ * Automatically prefers standalone `server.mjs` when present; falls back to `tsx server.ts`
+ * when running directly inside a full repository checkout.
  */
+const fs = require('node:fs');
+const path = require('node:path');
+
+const hasStandaloneBundle = fs.existsSync(path.join(__dirname, 'server.mjs'));
+
 module.exports = {
   apps: [
     {
       name: 'ffradar',
       cwd: __dirname,
-      script: './node_modules/tsx/dist/cli.mjs',
-      args: 'server.ts',
+      script: hasStandaloneBundle ? './server.mjs' : './node_modules/tsx/dist/cli.mjs',
+      args: hasStandaloneBundle ? undefined : 'server.ts',
       interpreter: 'node',
       exec_mode: 'fork',
       instances: 1,

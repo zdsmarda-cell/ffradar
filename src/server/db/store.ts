@@ -22,6 +22,7 @@ import type {
 import { ensureStorageDirs, saveTextArchive } from '../services/archiver.ts';
 import { detectLanguageCode } from '../services/translator.ts';
 import { buildSeedData } from './seedData.ts';
+import { MARIADB_SCHEMA_SQL } from './schemaSql.ts';
 import { SEED_ARCHIVE_EN_TEXTS, SEED_NEWS_TRANSLATIONS } from './seedTranslations.ts';
 
 interface PersistedState {
@@ -321,7 +322,12 @@ class FulfillmentStore {
   private async ensureMariaDbTables(): Promise<void> {
     if (!this.pool) return;
     const schemaPath = path.resolve(process.cwd(), 'src/server/db/schema.sql');
-    const sqlText = await fs.readFile(schemaPath, 'utf8');
+    let sqlText = MARIADB_SCHEMA_SQL;
+    try {
+      sqlText = await fs.readFile(schemaPath, 'utf8');
+    } catch {
+      // Standalone bundled server.mjs deployment without src/ directory — use embedded schema
+    }
     const statements = sqlText
       .split(/;\s*\n/)
       .map((s) => s.trim())
