@@ -8,6 +8,9 @@ import type {
   HiddenFee,
   MonitoredSource,
   NewsItem,
+  PriceListDiffItem,
+  PriceListItemSnapshot,
+  PriceListVersion,
   Provider,
   SearchQuerySource,
   ServicePrice,
@@ -355,6 +358,23 @@ export function mapSessionRow(r: Record<string, unknown>): StoredSessionRecord {
     lastActivityAt: fromMysqlDate(r.last_activity_at),
     expiresAt: fromMysqlDate(r.expires_at),
     revoked: Boolean(r.revoked),
+    createdAt: fromMysqlDate(r.created_at),
+  };
+}
+
+export function mapPriceListVersionRow(r: Record<string, unknown>): PriceListVersion {
+  return {
+    id: String(r.id),
+    providerId: String(r.provider_id),
+    versionNumber: Number(r.version_number),
+    versionLabel: String(r.version_label),
+    effectiveDate: String(r.effective_date),
+    sourceUrl: String(r.source_url),
+    sourceName: String(r.source_name),
+    archiveId: r.archive_id ? String(r.archive_id) : null,
+    items: parseJsonArray<PriceListItemSnapshot>(r.items_json),
+    diffsFromPrevious: parseJsonArray<PriceListDiffItem>(r.diffs_json),
+    changeSummary: String(r.change_summary || ''),
     createdAt: fromMysqlDate(r.created_at),
   };
 }

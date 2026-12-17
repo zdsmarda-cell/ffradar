@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Check, ExternalLink, Pencil, RefreshCw, X } from 'lucide-react';
-import type { ProviderDetailPayload, ServicePrice } from '../types/fulfillment';
+import { Check, ChevronDown, ChevronUp, ExternalLink, FileDown, Pencil, RefreshCw, X } from 'lucide-react';
+import type { PriceListVersion, ProviderDetailPayload, ServicePrice } from '../types/fulfillment';
 import { useI18n } from '../i18n/I18nContext';
-import { authFetch } from '../utils/api';
+import { authFetch, downloadAuthenticatedFile } from '../utils/api';
 import {
   formatDateCz,
   formatEur,
@@ -42,6 +42,9 @@ export function ProviderDetailDrawer({
   const [editingPriceId, setEditingPriceId] = useState<string | null>(null);
   const [draftPrice, setDraftPrice] = useState<string>('');
   const [savingPrice, setSavingPrice] = useState(false);
+  const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
+  const [downloadErr, setDownloadErr] = useState<string | null>(null);
+  const [expandedVersionId, setExpandedVersionId] = useState<string | null>(null);
 
   const loadDetail = useCallback(
     async (id: string) => {
@@ -134,7 +137,44 @@ export function ProviderDetailDrawer({
 
   if (!detail) return null;
 
-  const { provider, prices, hiddenFees: fees, reviews, contacts, financials, clients } = detail;
+  const {
+    provider,
+    prices,
+    priceListVersions = [],
+    hiddenFees: fees,
+    reviews,
+    contacts,
+    financials,
+    clients,
+  } = detail;
+
+  const handleDownloadVersion = async (
+    versionId: string,
+    format: 'pdf' | 'csv',
+    versionNumber?: number,
+  ) => {
+    const key = `${versionId}:${format}`;
+    setDownloadingKey(key);
+    setDownloadErr(null);
+    try {
+      const slug =
+        provider.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') ||
+        provider.id;
+      const suffix = versionNumber ? `v${versionNumber}` : 'latest';
+      await downloadAuthenticatedFile(
+        `/api/providers/${encodeURIComponent(provider.id)}/price-lists/${encodeURIComponent(versionId)}/download?format=${format}&lang=${lang}`,
+        `pricelist-${slug}-${suffix}.${format}`,
+      );
+    } catch (err) {
+      setDownloadErr(
+        err instanceof Error
+          ? err.message
+          : t('Nepodařilo se stáhnout ceník.', 'Failed to download price list.'),
+      );
+    } finally {
+      setDownloadingKey(null);
+    }
+  };
 
   const handleSavePrice = async (p: ServicePrice) => {
     const parsed = Number(draftPrice.replace(',', '.'));
@@ -189,6 +229,15 @@ export function ProviderDetailDrawer({
             </p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => handleDownloadVersion('latest', 'pdf')}
+              disabled={downloadingKey === 'latest:pdf'}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <FileDown className="w-3.5 h-3.5 text-[#1D4ED8]" />
+              <span>{t('Ceník PDF', 'Price List PDF')}</span>
+            </button>
             <button
               type="button"
               onClick={handleSyncAndReload}
@@ -306,6 +355,247 @@ export function ProviderDetailDrawer({
                   ))}
                 </tbody>
               </table>
+            </div>
+          </section>
+
+          {/* Downloadable Price Lists & Historical Versions with Exact Diffs */}
+          <section>
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200">
+              <div>
+                <h3 className="text-sm font-semibold text-slate-900">
+                  {t(
+                    `Ceník ke stažení & historické verze (${priceListVersions.length})`,
+                    `Downloadable Price List & Version History (${priceListVersions.length})`,
+                  )}
+                </h3>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  {t(
+                    'Každá úprava ceníku automaticky vytvoří novou verzi s přesným přehledem rozdílů oproti předchozí verzi.',
+                    'Every price update automatically creates a new version with exact line-by-line diffs vs. the previous version.',
+                  )}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => handleDownloadVersion('latest', 'pdf')}
+                  disabled={downloadingKey === 'latest:pdf'}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-50 rounded-md whitespace-nowrap cursor-pointer"
+                >
+                  <FileDown className="w-3.5 h-3.5" />
+                  <span>{t('Aktuální PDF', 'Latest PDF')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleDownloadVersion('latest', 'csv')}
+                  disabled={downloadingKey === 'latest:csv'}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 rounded-md whitespace-nowrap cursor-pointer"
+                >
+                  <FileDown className="w-3.5 h-3.5" />
+                  <span>{t('Aktuální CSV', 'Latest CSV')}</span>
+                </button>
+              </div>
+            </div>
+
+            {downloadErr && (
+              <p className="mt-2 text-xs text-[#B91C1C]">{downloadErr}</p>
+            )}
+
+            <div className="mt-3 space-y-3">
+              {priceListVersions.length === 0 && (
+                <p className="text-xs text-slate-500 py-2">
+                  {t('Zatím nejsou uloženy žádné verze ceníku.', 'No price list versions stored yet.')}
+                </p>
+              )}
+
+              {priceListVersions.map((ver: PriceListVersion, idx: number) => {
+                const isLatest = idx === 0;
+                const isExpanded = expandedVersionId === ver.id;
+                const pdfKey = `${ver.id}:pdf`;
+                const csvKey = `${ver.id}:csv`;
+                const prevVersionNumber = ver.versionNumber > 1 ? ver.versionNumber - 1 : null;
+
+                return (
+                  <div
+                    key={ver.id}
+                    className={`border rounded-lg p-3.5 text-xs ${
+                      isLatest ? 'border-slate-300 bg-slate-50/60' : 'border-slate-200 bg-white'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-mono font-bold text-slate-900">
+                            v{ver.versionNumber}
+                          </span>
+                          <span className="font-semibold text-slate-900">
+                            {ver.versionLabel}
+                          </span>
+                          {isLatest && (
+                            <span className="text-[11px] font-medium text-[#1D4ED8]">
+                              {t('Aktuální verze', 'Current version')}
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-500 mt-0.5">
+                          {t('Platnost od:', 'Effective:')}{' '}
+                          <span className="font-mono tabular-nums">
+                            {formatDateCz(ver.effectiveDate, lang)}
+                          </span>
+                          <span className="mx-1.5 text-slate-300">·</span>
+                          <span>{ver.items.length} {t('položek', 'items')}</span>
+                        </div>
+                        {ver.changeSummary && (
+                          <div className="text-[11px] text-slate-700 mt-1">
+                            {ver.changeSummary}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadVersion(ver.id, 'pdf', ver.versionNumber)}
+                          disabled={downloadingKey === pdfKey}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 rounded transition-colors disabled:opacity-50 cursor-pointer"
+                        >
+                          <FileDown className="w-3 h-3" />
+                          <span>{downloadingKey === pdfKey ? '...' : 'PDF'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDownloadVersion(ver.id, 'csv', ver.versionNumber)}
+                          disabled={downloadingKey === csvKey}
+                          className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 bg-slate-100 hover:bg-slate-200 rounded transition-colors disabled:opacity-50 cursor-pointer"
+                        >
+                          <FileDown className="w-3 h-3" />
+                          <span>{downloadingKey === csvKey ? '...' : 'CSV'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedVersionId(isExpanded ? null : ver.id)
+                          }
+                          className="inline-flex items-center gap-0.5 px-2 py-1 text-[11px] text-slate-600 hover:text-slate-900 rounded hover:bg-slate-100 cursor-pointer"
+                        >
+                          <span>{t('Položky', 'Items')}</span>
+                          {isExpanded ? (
+                            <ChevronUp className="w-3 h-3" />
+                          ) : (
+                            <ChevronDown className="w-3 h-3" />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Exact Diff vs Previous Version */}
+                    {ver.diffsFromPrevious.length > 0 ? (
+                      <div className="mt-3 pt-2.5 border-t border-slate-200">
+                        <div className="text-[11px] font-semibold text-slate-700 mb-1.5">
+                          {t(
+                            `Rozdíly oproti předchozí verzi (v${prevVersionNumber ?? ver.versionNumber - 1}):`,
+                            `Differences vs. previous version (v${prevVersionNumber ?? ver.versionNumber - 1}):`,
+                          )}
+                        </div>
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left text-[11px] border-collapse">
+                            <thead>
+                              <tr className="text-slate-500 border-b border-slate-200">
+                                <th className="py-1 pr-2 font-medium">{t('Služba', 'Service')}</th>
+                                <th className="py-1 px-2 font-medium text-right">{t('Předchozí', 'Previous')}</th>
+                                <th className="py-1 px-2 font-medium text-right">{t('Nová', 'New')}</th>
+                                <th className="py-1 px-2 font-medium text-right">{t('Rozdíl EUR', 'Diff EUR')}</th>
+                                <th className="py-1 pl-2 font-medium text-right">{t('Změna %', 'Change %')}</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {ver.diffsFromPrevious.map((d, dIdx) => {
+                                const isUp = d.changeType === 'increased';
+                                const isDown = d.changeType === 'decreased';
+                                const diffColor = isUp
+                                  ? 'text-[#B91C1C] font-semibold'
+                                  : isDown
+                                    ? 'text-[#15803D] font-semibold'
+                                    : 'text-[#1D4ED8] font-medium';
+                                const sign = d.deltaEur !== null && d.deltaEur > 0 ? '+' : '';
+                                const pctSign = d.deltaPct !== null && d.deltaPct > 0 ? '+' : '';
+                                return (
+                                  <tr key={`${ver.id}-${d.serviceType}-${dIdx}`}>
+                                    <td className="py-1.5 pr-2 text-slate-800">
+                                      <span className="font-medium">{d.serviceLabel}</span>{' '}
+                                      <span className="text-slate-400">({d.unit})</span>
+                                    </td>
+                                    <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                                      {d.oldPriceEur !== null
+                                        ? formatEur(d.oldPriceEur, 2, lang)
+                                        : '—'}
+                                    </td>
+                                    <td className="py-1.5 px-2 text-right font-mono tabular-nums text-slate-900 font-medium whitespace-nowrap">
+                                      {d.newPriceEur !== null
+                                        ? formatEur(d.newPriceEur, 2, lang)
+                                        : '—'}
+                                    </td>
+                                    <td className={`py-1.5 px-2 text-right font-mono tabular-nums whitespace-nowrap ${diffColor}`}>
+                                      {d.deltaEur !== null
+                                        ? `${sign}${formatEur(d.deltaEur, 2, lang)}`
+                                        : d.changeType === 'added'
+                                          ? t('Nová položka', 'Added')
+                                          : t('Odebráno', 'Removed')}
+                                    </td>
+                                    <td className={`py-1.5 pl-2 text-right font-mono tabular-nums whitespace-nowrap ${diffColor}`}>
+                                      {d.deltaPct !== null
+                                        ? `${pctSign}${d.deltaPct.toFixed(1)} %`
+                                        : '—'}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="mt-2 pt-2 border-t border-slate-100 text-[11px] text-slate-500">
+                        {ver.versionNumber === 1
+                          ? t(
+                              'Výchozí verze ceníku (baseline) — další verze zde zobrazí přesné rozdíly v EUR i %.',
+                              'Initial baseline price list — subsequent updates will display exact EUR and % diffs here.',
+                            )
+                          : t(
+                              'Bez cenových rozdílů oproti předchozí verzi (potvrzení platnosti ceníku).',
+                              'No price changes vs. previous version (validity confirmation snapshot).',
+                            )}
+                      </div>
+                    )}
+
+                    {/* Expandable full snapshot items for this historical version */}
+                    {isExpanded && (
+                      <div className="mt-3 pt-2.5 border-t border-slate-200 overflow-x-auto">
+                        <table className="w-full text-left text-[11px] border-collapse">
+                          <thead>
+                            <tr className="text-slate-500 border-b border-slate-200">
+                              <th className="py-1 pr-2 font-medium">{t('Služba', 'Service')}</th>
+                              <th className="py-1 px-2 font-medium">{t('Jednotka', 'Unit')}</th>
+                              <th className="py-1 pl-2 font-medium text-right">{t('Cena EUR', 'Price EUR')}</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {ver.items.map((item) => (
+                              <tr key={`${ver.id}-item-${item.serviceType}`}>
+                                <td className="py-1 pr-2 text-slate-800">{item.serviceLabel}</td>
+                                <td className="py-1 px-2 text-slate-500">{item.unit}</td>
+                                <td className="py-1 pl-2 text-right font-mono tabular-nums text-slate-900 font-medium">
+                                  {formatEur(item.priceEur, 2, lang)}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </section>
 

@@ -34,6 +34,19 @@ import {
   getReportFilePath,
   getSchemaSqlPath,
 } from './src/server/services/pdfGenerator.ts';
+import {
+  generatePriceListCsv,
+  generatePriceListPdfBuffer,
+} from './src/server/services/priceListService.ts';
+import {
+  COUNTRY_CODEBOOK,
+  detectCountryFromQuery,
+  detectCountryFromWebContent,
+} from './src/server/services/countryCodebook.ts';
+import {
+  runAllSourcesSweep,
+  runFullOperatorResearch,
+} from './src/server/services/deepResearchService.ts';
 import type {
   AppLanguage,
   ArchiveVariantKey,
@@ -67,7 +80,17 @@ function resolveAppPort(): number {
 }
 
 const APP_PORT = resolveAppPort();
-const SYNC_INTERVAL_HOURS = Math.max(1, Number(process.env.SYNC_INTERVAL_HOURS || 24));
+const SYNC_INTERVAL_HOURS = Math.max(1, Number(process.env.SYNC_INTERVAL_HOURS || 6));
+const DISCOVERY_INTERVAL_MINUTES = Math.max(
+  15,
+  Number(process.env.DISCOVERY_INTERVAL_MINUTES || 60),
+);
+const DISCOVERY_BATCH_SIZE = Math.min(8, Math.max(1, Number(process.env.DISCOVERY_BATCH_SIZE || 3)));
+const SOURCE_SWEEP_INTERVAL_MINUTES = Math.max(
+  15,
+  Number(process.env.SOURCE_SWEEP_INTERVAL_MINUTES || 60),
+);
+const AUTO_SCHEDULER_ENABLED = String(process.env.AUTO_SCHEDULER_ENABLED || 'true').toLowerCase() !== 'false';
 
 function computeNextWeeklyMonday(): string {
   const now = new Date();
@@ -78,23 +101,95 @@ function computeNextWeeklyMonday(): string {
   return next.toISOString();
 }
 
+let discoveryInFlight = false;
+let sourceSweepInFlight = false;
+let fullSyncInFlight = false;
+
 function scheduleAutomation() {
-  const intervalMs = SYNC_INTERVAL_HOURS * 60 * 60 * 1000;
-  let nextSync = new Date(Date.now() + intervalMs).toISOString();
+  const syncIntervalMs = SYNC_INTERVAL_HOURS * 60 * 60 * 1000;
+  const discoveryIntervalMs = DISCOVERY_INTERVAL_MINUTES * 60 * 1000;
+  const sourceSweepIntervalMs = SOURCE_SWEEP_INTERVAL_MINUTES * 60 * 1000;
+  const earliestIntervalMs = Math.min(discoveryIntervalMs, sourceSweepIntervalMs);
+  let nextSync = new Date(Date.now() + earliestIntervalMs).toISOString();
   let nextReport = computeNextWeeklyMonday();
   store.setScheduleMetadata(nextSync, nextReport);
 
-  setInterval(async () => {
+  if (!AUTO_SCHEDULER_ENABLED) {
+    console.log('[Scheduler] AUTO_SCHEDULER_ENABLED=false — background automation paused.');
+    return;
+  }
+
+  const runHourlyDiscovery = async () => {
+    if (discoveryInFlight) return;
+    discoveryInFlight = true;
     try {
-      console.log('[Scheduler] Running scheduled daily synchronization...');
-      await runAgentSync();
+      console.log(
+        `[Scheduler] Running hourly multi-engine EU discovery + deep research (${DISCOVERY_BATCH_SIZE} country queries)...`,
+      );
+      const res = await runSearchDiscovery(undefined, DISCOVERY_BATCH_SIZE);
+      console.log(`[Scheduler] Discovery finished: ${res.message}`);
     } catch (err) {
-      console.error('[Scheduler] Daily sync failed:', err);
+      console.error('[Scheduler] Hourly discovery failed:', err);
     } finally {
-      nextSync = new Date(Date.now() + intervalMs).toISOString();
+      discoveryInFlight = false;
+      nextSync = new Date(Date.now() + earliestIntervalMs).toISOString();
       store.setScheduleMetadata(nextSync, computeNextWeeklyMonday());
     }
-  }, intervalMs);
+  };
+
+  const runDueSourcesSweep = async () => {
+    if (sourceSweepInFlight || fullSyncInFlight) return;
+    sourceSweepInFlight = true;
+    try {
+      console.log('[Scheduler] Sweeping all due active monitored sources (pricing, socials, reviews, news)...');
+      const res = await runAllSourcesSweep({ onlyDue: true, extractPriceChanges: true });
+      console.log(
+        `[Scheduler] Source sweep finished: checked ${res.sourcesChecked}/${res.totalActiveSources} active sources (changed: ${res.sourcesChanged}, price updates: ${res.pricesUpdated}, errors: ${res.errorsCount}).`,
+      );
+    } catch (err) {
+      console.error('[Scheduler] Due source sweep failed:', err);
+    } finally {
+      sourceSweepInFlight = false;
+      nextSync = new Date(Date.now() + earliestIntervalMs).toISOString();
+      store.setScheduleMetadata(nextSync, computeNextWeeklyMonday());
+    }
+  };
+
+  const runFullPeriodicSync = async () => {
+    if (fullSyncInFlight) return;
+    fullSyncInFlight = true;
+    try {
+      console.log('[Scheduler] Running full scheduled synchronization of 100% active sources, pricing, socials & news...');
+      const res = await runAgentSync({ onlyDueSources: false, isScheduled: true });
+      console.log(`[Scheduler] Full scheduled sync finished: ${res.message}`);
+    } catch (err) {
+      console.error('[Scheduler] Scheduled full sync failed:', err);
+    } finally {
+      fullSyncInFlight = false;
+      nextSync = new Date(Date.now() + earliestIntervalMs).toISOString();
+      store.setScheduleMetadata(nextSync, computeNextWeeklyMonday());
+    }
+  };
+
+  // Startup warmup (45s after boot): automatically checks any unchecked/overdue sources without waiting for user clicks
+  setTimeout(() => {
+    void runDueSourcesSweep();
+  }, 45_000);
+
+  // Hourly multi-engine EU discovery + full deep research on every newly discovered operator
+  setInterval(() => {
+    void runHourlyDiscovery();
+  }, discoveryIntervalMs);
+
+  // Hourly sweep of all due monitored sources (pricing pages, social media, reviews, news, registries)
+  setInterval(() => {
+    void runDueSourcesSweep();
+  }, sourceSweepIntervalMs);
+
+  // Full 100% monitored-source archive, price-change diffing, AI news/fees & rotating deep operator refresh
+  setInterval(() => {
+    void runFullPeriodicSync();
+  }, syncIntervalMs);
 
   // Weekly automatic PDF report check every 6 hours
   setInterval(async () => {
@@ -514,6 +609,70 @@ async function startServer() {
     }
   });
 
+  app.get('/api/providers/:id/price-lists', async (req, res) => {
+    try {
+      const versions = await store.getProviderPriceListVersions(req.params.id);
+      res.json({ versions });
+    } catch (err) {
+      console.error('GET /api/providers/:id/price-lists error:', err);
+      res.status(500).json({ error: 'Nepodařilo se načíst verze ceníků.' });
+    }
+  });
+
+  app.get('/api/providers/:id/price-lists/:versionId/download', async (req, res) => {
+    try {
+      const result = await store.getPriceListVersionForDownload(
+        req.params.id,
+        req.params.versionId,
+      );
+      if (!result) {
+        res.status(404).json({ error: 'Požadovaná verze ceníku nebyla nalezena.' });
+        return;
+      }
+      const format = String(req.query.format || 'pdf').toLowerCase() === 'csv' ? 'csv' : 'pdf';
+      const lang: AppLanguage = String(req.query.lang || '').toLowerCase() === 'en' ? 'en' : 'cs';
+      const slug = result.provider.name
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-|-$/g, '') || result.provider.id;
+      const baseName = `pricelist-${slug}-v${result.version.versionNumber}-${result.version.effectiveDate}`;
+
+      if (format === 'csv') {
+        const csv = generatePriceListCsv(result.provider, result.version, lang);
+        res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+        res.setHeader('Content-Disposition', `attachment; filename="${baseName}.csv"`);
+        res.send(csv);
+        return;
+      }
+
+      const pdfBuffer = await generatePriceListPdfBuffer(result.provider, result.version, lang);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${baseName}.pdf"`);
+      res.send(pdfBuffer);
+    } catch (err) {
+      console.error('GET /api/providers/:id/price-lists/:versionId/download error:', err);
+      res.status(500).json({ error: 'Nepodařilo se vygenerovat soubor ceníku.' });
+    }
+  });
+
+  app.post('/api/providers/:id/price-lists/snapshot', async (req, res) => {
+    try {
+      const body = (req.body || {}) as { note?: string };
+      const created = await store.createPriceListVersionSnapshot({
+        providerId: req.params.id,
+        note: typeof body.note === 'string' ? body.note.trim().slice(0, 300) : undefined,
+      });
+      if (!created) {
+        res.status(404).json({ error: 'Operátor nebo jeho ceny nebyly nalezeny.' });
+        return;
+      }
+      res.json({ version: created, dashboard: await store.getOverview() });
+    } catch (err) {
+      console.error('POST /api/providers/:id/price-lists/snapshot error:', err);
+      res.status(500).json({ error: 'Nepodařilo se uložit novou verzi ceníku.' });
+    }
+  });
+
   app.get('/api/dashboard', async (_req, res) => {
     try {
       const overview = await store.getOverview();
@@ -545,6 +704,29 @@ async function startServer() {
     }
   });
 
+  app.get('/api/countries', (_req, res) => {
+    res.json({
+      countries: COUNTRY_CODEBOOK.map(({ code, nameCs, nameEn, regionLabel }) => ({
+        code,
+        nameCs,
+        nameEn,
+        regionLabel,
+      })),
+    });
+  });
+
+  app.post('/api/providers/:id/full-research', async (req, res) => {
+    try {
+      const result = await runFullOperatorResearch(req.params.id);
+      const dashboard = await store.getOverview();
+      res.json({ result, dashboard });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Kompletní rešerše operátora selhala.';
+      res.status(400).json({ error: message });
+    }
+  });
+
   app.post('/api/providers/research', async (req, res) => {
     try {
       const { name, country, websiteUrl } = req.body as {
@@ -552,14 +734,14 @@ async function startServer() {
         country?: string;
         websiteUrl?: string;
       };
-      if (!name?.trim() || !country?.trim() || !websiteUrl?.trim()) {
-        res.status(400).json({ error: 'Vyplňte název operátora, zemi a platnou URL webu.' });
+      if (!name?.trim() || !websiteUrl?.trim()) {
+        res.status(400).json({ error: 'Vyplňte název operátora a platnou URL webu.' });
         return;
       }
       await validateSafePublicUrl(websiteUrl.trim());
       const out = await researchAndAddProvider({
         name: name.trim().slice(0, 120),
-        country: country.trim().slice(0, 80),
+        country: country?.trim() ? country.trim().slice(0, 80) : undefined,
         websiteUrl: websiteUrl.trim(),
       });
       const dashboard = await store.getOverview();
@@ -578,7 +760,6 @@ async function startServer() {
         providerId?: string | null;
         sourceType?: SourceType;
         language?: string;
-        region?: string;
         checkFrequency?: 'daily' | 'weekly';
         notes?: string;
       };
@@ -592,11 +773,28 @@ async function startServer() {
         ? dash.providers.find((p) => p.id === body.providerId)
         : null;
 
-      const { snapshot, liveFetched } = await fetchAndArchiveUrl(
+      const { snapshot, plainText, liveFetched } = await fetchAndArchiveUrl(
         parsed.toString(),
         body.name.trim(),
       );
       await store.addArchive(snapshot);
+
+      const detectedLanguage = (
+        body.language?.trim() ||
+        snapshot.originalLanguage ||
+        'EN'
+      )
+        .toUpperCase()
+        .slice(0, 16);
+
+      // Automatically detect country/region from crawled web content & URL using the unified codebook
+      const detectedCountry = detectCountryFromWebContent({
+        url: parsed.toString(),
+        title: snapshot.title || body.name.trim(),
+        text: plainText,
+        language: detectedLanguage,
+        providerCountry: matchedProvider?.country || null,
+      });
 
       const newSource: MonitoredSource = {
         id: `src_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
@@ -605,8 +803,8 @@ async function startServer() {
         name: body.name.trim().slice(0, 200),
         url: parsed.toString(),
         sourceType: body.sourceType || 'zpravodajstvi',
-        language: (body.language || 'EN').trim().slice(0, 16),
-        region: (body.region || 'Global / EU').trim().slice(0, 64),
+        language: detectedLanguage,
+        region: detectedCountry.regionLabel,
         checkFrequency: body.checkFrequency === 'weekly' ? 'weekly' : 'daily',
         active: true,
         lastCheckedAt: snapshot.fetchedAt,
@@ -619,7 +817,16 @@ async function startServer() {
 
       await store.addMonitoredSource(newSource);
       const dashboard = await store.getOverview();
-      res.status(201).json({ source: newSource, dashboard });
+      res.status(201).json({
+        source: newSource,
+        detectedCountry: {
+          code: detectedCountry.code,
+          nameCs: detectedCountry.nameCs,
+          nameEn: detectedCountry.nameEn,
+          regionLabel: detectedCountry.regionLabel,
+        },
+        dashboard,
+      });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Nepodařilo se přidat zdroj.';
       res.status(400).json({ error: message });
@@ -631,7 +838,6 @@ async function startServer() {
       const body = req.body as {
         query?: string;
         language?: string;
-        region?: string;
         scope?: SearchQueryScope;
         autoAddProviders?: boolean;
         notes?: string;
@@ -640,11 +846,15 @@ async function startServer() {
         res.status(400).json({ error: 'Zadejte vyhledávací frázi.' });
         return;
       }
+      const queryText = body.query.trim().slice(0, 320);
+      const queryLang = (body.language || 'EN').trim().slice(0, 16);
+      const detectedCountry = detectCountryFromQuery(queryText, queryLang);
+
       const sq: SearchQuerySource = {
         id: `sq_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
-        query: body.query.trim().slice(0, 320),
-        language: (body.language || 'EN').trim().slice(0, 16),
-        region: (body.region || 'Global / EU').trim().slice(0, 64),
+        query: queryText,
+        language: queryLang,
+        region: detectedCountry.regionLabel,
         scope: body.scope || 'discover_providers',
         autoAddProviders: body.autoAddProviders !== false,
         active: true,

@@ -353,8 +353,7 @@ export function SourcesView({
     url: '',
     providerId: '',
     sourceType: 'zpravodajstvi' as SourceType,
-    language: 'EN',
-    region: 'Europe / Global',
+    language: '',
     checkFrequency: 'daily' as 'daily' | 'weekly',
     notes: '',
   });
@@ -365,7 +364,6 @@ export function SourcesView({
   const [queryForm, setQueryForm] = useState({
     query: '',
     language: 'EN',
-    region: 'Europe',
     scope: 'discover_providers' as SearchQueryScope,
     autoAddProviders: true,
     notes: '',
@@ -435,8 +433,7 @@ export function SourcesView({
         url: '',
         providerId: '',
         sourceType: 'zpravodajstvi',
-        language: 'EN',
-        region: 'Europe / Global',
+        language: '',
         checkFrequency: 'daily',
         notes: '',
       });
@@ -459,7 +456,6 @@ export function SourcesView({
       setQueryForm({
         query: '',
         language: 'EN',
-        region: 'Europe',
         scope: 'discover_providers',
         autoAddProviders: true,
         notes: '',
@@ -485,14 +481,14 @@ export function SourcesView({
           <div>
             <h2 className="text-base font-semibold text-slate-900">
               {t(
-                'AI vyhledávací fráze (objevování nových firem a světových zdrojů)',
-                'AI Search Phrases (Auto-Discovering Operators & Global Sources)',
+                `Multi-engine AI vyhledávací fráze (${searchQueries.length}) — každou hodinu`,
+                `Multi-Engine AI Search Phrases (${searchQueries.length}) — Hourly`,
               )}
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               {t(
-                'Agent pravidelně prohledává Google v EN, DE, FR, NL, PL i CS, prověřuje nalezené URL, archivuje obsah ve všech jazykových mutacích (CZ + EN + originál) a automaticky doplňuje nové evropské operátory',
-                'Agent queries Google across EN, DE, FR, NL, PL & CS, verifies URLs, archives snapshots in Original + CS + EN editions, and automatically onboards new European 3PL operators',
+                'Každou hodinu automaticky prohledává Google, DuckDuckGo, Bing, Seznam, Mojeek a Ecosia napříč všemi evropskými trhy, živě prověřuje weby, určuje zemi podle jednotného číselníku a doplňuje nové 3PL operátory',
+                'Automatically crawls Google, DuckDuckGo, Bing, Seznam, Mojeek & Ecosia every hour across European markets, live-verifies websites, detects country via the unified ISO codebook, and onboards new 3PL operators',
               )}
             </p>
           </div>
@@ -566,19 +562,12 @@ export function SourcesView({
             </select>
             <input
               type="text"
-              placeholder={t('Region (např. Španělsko & Itálie, Celý svět)', 'Region (e.g. Spain & Italy, Global)')}
-              value={queryForm.region}
-              onChange={(e) => setQueryForm({ ...queryForm, region: e.target.value })}
-              className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-md"
-            />
-            <input
-              type="text"
               placeholder={t('Poznámka k extrakci a ověření zdrojů', 'Notes for extraction & verification')}
               value={queryForm.notes}
               onChange={(e) => setQueryForm({ ...queryForm, notes: e.target.value })}
               className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-md md:col-span-2"
             />
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center justify-between gap-2 md:col-span-2">
               <label className="inline-flex items-center gap-1.5 text-slate-700 cursor-pointer">
                 <input
                   type="checkbox"
@@ -590,6 +579,9 @@ export function SourcesView({
                 />
                 <span>{t('Auto-doplnit firmy', 'Auto-add operators')}</span>
               </label>
+              <span className="text-[11px] text-slate-500">
+                {t('Země se určí automaticky podle jednotného číselníku', 'Country auto-detected via unified codebook')}
+              </span>
               <button
                 type="submit"
                 disabled={savingQuery}
@@ -704,8 +696,8 @@ export function SourcesView({
             </h2>
             <p className="text-xs text-slate-500 mt-0.5">
               {t(
-                'Každý stažený zdroj se ukládá v originále, češtině i angličtině · Další automatický běh:',
-                'Every fetched source is archived in Original, Czech & English editions · Next scheduled sync:',
+                'Všechny aktivní zdroje (ceníky, sociální sítě, recenze, média) se kontrolují automaticky bez ručního zásahu · Další plánovaný běh:',
+                'All active sources (price lists, social media, reviews, media) are checked automatically on schedule · Next run:',
               )}{' '}
               <span className="font-mono tabular-nums">{formatDateTimeCz(data.nextSyncAt, lang)}</span>
             </p>
@@ -805,16 +797,9 @@ export function SourcesView({
             </select>
             <input
               type="text"
-              placeholder={t('Jazyk (např. EN, DE / EN, FR)', 'Language (e.g. EN, DE / EN, FR)')}
+              placeholder={t('Jazyk (volitelné — jinak se detekuje z webu)', 'Language (optional — auto-detected from web)')}
               value={form.language}
               onChange={(e) => setForm({ ...form, language: e.target.value })}
-              className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-md"
-            />
-            <input
-              type="text"
-              placeholder={t('Region (např. Německo / Evropa, USA / Global)', 'Region (e.g. Germany / Europe, Global)')}
-              value={form.region}
-              onChange={(e) => setForm({ ...form, region: e.target.value })}
               className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-md"
             />
             <input
@@ -822,7 +807,7 @@ export function SourcesView({
               placeholder={t('Poznámka k extrakci dat', 'Extraction notes')}
               value={form.notes}
               onChange={(e) => setForm({ ...form, notes: e.target.value })}
-              className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-md"
+              className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-md md:col-span-2"
             />
             <button
               type="submit"
@@ -830,9 +815,15 @@ export function SourcesView({
               className="px-3 py-1.5 bg-[#1D4ED8] text-white font-medium rounded-md hover:bg-[#1E40AF] cursor-pointer"
             >
               {saving
-                ? t('Stahuji a překládám...', 'Fetching & archiving...')
+                ? t('Stahuji a určuji zemi...', 'Fetching & detecting country...')
                 : t('Přidat a ihned stáhnout', 'Add & fetch now')}
             </button>
+            <div className="col-span-full text-[11px] text-slate-500">
+              {t(
+                'Země zdroje se nevyplňuje — po stažení stránky se automaticky rozpozná z domény a obsahu webu do jednotného číselníku zemí (ISO).',
+                'Country is not entered manually — after crawling the page it is automatically detected from domain & web content into the unified ISO country codebook.',
+              )}
+            </div>
             {err && <div className="col-span-full text-[#B91C1C]">{err}</div>}
           </form>
         )}

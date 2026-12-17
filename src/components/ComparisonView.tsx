@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
-import { ArrowUpDown, Plus, Search, SlidersHorizontal, X } from 'lucide-react';
+import { ArrowUpDown, FileDown, Plus, Search, SlidersHorizontal, X } from 'lucide-react';
 import type { DashboardPayload, ServiceType } from '../types/fulfillment';
 import { useI18n } from '../i18n/I18nContext';
+import { downloadAuthenticatedFile } from '../utils/api';
 import { formatDateCz, formatEur, formatInt } from '../utils/format';
 import { SourceProvenance } from './SourceProvenance';
 
@@ -9,7 +10,7 @@ interface ComparisonViewProps {
   data: DashboardPayload;
   onSelectProvider: (providerId: string) => void;
   onOpenArchive: (archiveId: string) => void;
-  onResearchProvider: (payload: { name: string; country: string; websiteUrl: string }) => Promise<void>;
+  onResearchProvider: (payload: { name: string; country?: string; websiteUrl: string }) => Promise<void>;
   busy: boolean;
 }
 
@@ -35,12 +36,12 @@ export function ComparisonView({
   const [returnRatePct, setReturnRatePct] = useState(8);
   const [includeShipping, setIncludeShipping] = useState(true);
 
-  // Add new provider via AI agent
+  // Add new provider via AI agent (country is auto-detected from web using unified codebook)
   const [showAddForm, setShowAddForm] = useState(false);
   const [newName, setNewName] = useState('');
-  const [newCountry, setNewCountry] = useState('');
   const [newUrl, setNewUrl] = useState('');
   const [addError, setAddError] = useState<string | null>(null);
+  const [downloadingProviderId, setDownloadingProviderId] = useState<string | null>(null);
 
   const countries = useMemo(() => {
     const set = new Set(data.providers.map((p) => p.country));
@@ -144,26 +145,49 @@ export function ComparisonView({
   const handleCreateProvider = async (e: React.FormEvent) => {
     e.preventDefault();
     setAddError(null);
-    if (!newName.trim() || !newCountry.trim() || !newUrl.trim()) {
+    if (!newName.trim() || !newUrl.trim()) {
       setAddError(
-        t('Vyplňte název operátora, zemi a URL webu.', 'Enter operator name, country, and website URL.'),
+        t('Vyplňte název operátora a URL webu.', 'Enter operator name and website URL.'),
       );
       return;
     }
     try {
       await onResearchProvider({
         name: newName.trim(),
-        country: newCountry.trim(),
         websiteUrl: newUrl.trim(),
       });
       setNewName('');
-      setNewCountry('');
       setNewUrl('');
       setShowAddForm(false);
     } catch (err) {
       setAddError(
         err instanceof Error ? err.message : t('Přidání operátora selhalo.', 'Failed to add operator.'),
       );
+    }
+  };
+
+  const handleDownloadLatestPriceList = async (
+    e: React.MouseEvent,
+    providerId: string,
+    providerName: string,
+  ) => {
+    e.stopPropagation();
+    setDownloadingProviderId(providerId);
+    try {
+      const slug =
+        providerName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || providerId;
+      await downloadAuthenticatedFile(
+        `/api/providers/${encodeURIComponent(providerId)}/price-lists/latest/download?format=pdf&lang=${lang}`,
+        `pricelist-${slug}.pdf`,
+      );
+    } catch (err) {
+      setAddError(
+        err instanceof Error
+          ? err.message
+          : t('Ceník se nepodařilo stáhnout.', 'Failed to download price list.'),
+      );
+    } finally {
+      setDownloadingProviderId(null);
     }
   };
 
@@ -398,23 +422,16 @@ export function ComparisonView({
           >
             <div className="text-xs font-medium text-slate-800">
               {t(
-                'Agentická rešerše nového evropského fulfillmentu (stáhne web v CZ/EN/originále a doplní ceník i poplatky)',
-                'Agentic research for a new European 3PL (archives source in Original/CS/EN and extracts pricing & hidden fees)',
+                'Agentická rešerše nového evropského fulfillmentu (automaticky určí zemi z webu podle jednotného číselníku a doplní ceník i poplatky)',
+                'Agentic research for a new European 3PL (auto-detects HQ country from web via unified codebook and extracts pricing & hidden fees)',
               )}
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
               <input
                 type="text"
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 placeholder={t('Název operátora (např. ShipBob Europe)', 'Operator name (e.g. ShipBob Europe)')}
-                className="px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
-              />
-              <input
-                type="text"
-                value={newCountry}
-                onChange={(e) => setNewCountry(e.target.value)}
-                placeholder={t('Země sídla (např. Polsko / Německo)', 'HQ country (e.g. Poland / Germany)')}
                 className="px-3 py-1.5 text-xs bg-white border border-slate-200 rounded-md"
               />
               <input
@@ -464,8 +481,11 @@ export function ComparisonView({
                 <th className="py-3 px-3 whitespace-nowrap">
                   {t('Skryté poplatky', 'Hidden fees')}
                 </th>
-                <th className="py-3 pl-3 pr-5 text-right whitespace-nowrap">
+                <th className="py-3 px-3 text-right whitespace-nowrap">
                   {t('Recenze', 'Reviews')}
+                </th>
+                <th className="py-3 pl-3 pr-5 text-right whitespace-nowrap">
+                  {t('Ceník', 'Price List')}
                 </th>
               </tr>
             </thead>
@@ -545,7 +565,7 @@ export function ComparisonView({
                       </div>
                     )}
                   </td>
-                  <td className="py-3.5 pl-3 pr-5 text-right font-mono tabular-nums align-top whitespace-nowrap">
+                  <td className="py-3.5 px-3 text-right font-mono tabular-nums align-top whitespace-nowrap">
                     {row.rating !== null ? (
                       <>
                         <div className="font-semibold text-slate-900">
@@ -558,6 +578,30 @@ export function ComparisonView({
                     ) : (
                       <span className="text-slate-400">—</span>
                     )}
+                  </td>
+                  <td
+                    className="py-3.5 pl-3 pr-5 text-right align-top whitespace-nowrap"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <button
+                      type="button"
+                      disabled={downloadingProviderId === row.provider.id}
+                      onClick={(e) =>
+                        handleDownloadLatestPriceList(e, row.provider.id, row.provider.name)
+                      }
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-[#1D4ED8] bg-blue-50 hover:bg-blue-100 rounded-md transition-colors disabled:opacity-50 cursor-pointer"
+                      title={t(
+                        'Stáhnout aktuální ceník v PDF včetně rozdílů oproti předchozí verzi',
+                        'Download latest PDF price list with diffs vs. previous version',
+                      )}
+                    >
+                      <FileDown className="w-3.5 h-3.5" />
+                      <span>
+                        {downloadingProviderId === row.provider.id
+                          ? '...'
+                          : t('PDF', 'PDF')}
+                      </span>
+                    </button>
                   </td>
                 </tr>
               ))}

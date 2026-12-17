@@ -413,7 +413,7 @@ export default function App() {
 
   const handleResearchProvider = async (payload: {
     name: string;
-    country: string;
+    country?: string;
     websiteUrl: string;
   }) => {
     setSyncing(true);

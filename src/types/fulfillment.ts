@@ -329,9 +329,44 @@ export interface OverviewPayload {
   providers: Provider[];
 }
 
+export interface PriceListItemSnapshot {
+  serviceType: ServicePrice['serviceType'];
+  serviceLabel: string;
+  unit: string;
+  priceEur: number;
+  notes: string;
+}
+
+export interface PriceListDiffItem {
+  serviceType: string;
+  serviceLabel: string;
+  unit: string;
+  oldPriceEur: number | null;
+  newPriceEur: number | null;
+  deltaEur: number | null;
+  deltaPct: number | null;
+  changeType: 'increased' | 'decreased' | 'added' | 'removed';
+}
+
+export interface PriceListVersion {
+  id: string;
+  providerId: string;
+  versionNumber: number;
+  versionLabel: string;
+  effectiveDate: string;
+  sourceUrl: string;
+  sourceName: string;
+  archiveId: string | null;
+  items: PriceListItemSnapshot[];
+  diffsFromPrevious: PriceListDiffItem[];
+  changeSummary: string;
+  createdAt: string;
+}
+
 export interface ProviderDetailPayload {
   provider: Provider;
   prices: ServicePrice[];
+  priceListVersions: PriceListVersion[];
   shippingRates: ShippingRate[];
   hiddenFees: HiddenFee[];
   reviews: CustomerReview[];

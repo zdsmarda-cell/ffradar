@@ -10,6 +10,7 @@ import type {
   SearchQuerySource,
   ServicePrice,
 } from '../../types/fulfillment.ts';
+import { buildCountryDiscoveryQueries } from './seedDiscoveryQueries.ts';
 
 const UPDATED_RECENT = '2026-12-16T06:00:00.000Z';
 const UPDATED_PREV = '2026-12-14T06:00:00.000Z';
@@ -734,7 +735,7 @@ export function buildExpandedEuropeAndGlobalData() {
     clients,
     news,
     globalSources,
-    searchQueries,
+    searchQueries: [...searchQueries, ...buildCountryDiscoveryQueries()],
     archiveTexts,
   };
 }

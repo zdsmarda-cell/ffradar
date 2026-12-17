@@ -13,6 +13,16 @@ import type {
 } from '../../types/fulfillment.ts';
 import { store } from '../db/store.ts';
 import { fetchAndArchiveUrl, saveTextArchive } from './archiver.ts';
+import {
+  detectCountryFromWebContent,
+  normalizeCountriesServed,
+  normalizeCountryToCodebook,
+} from './countryCodebook.ts';
+import {
+  runAllSourcesSweep,
+  runFullOperatorResearch,
+} from './deepResearchService.ts';
+import { searchMultipleEnginesAndVerify } from './multiEngineSearch.ts';
 
 let cachedClient: GoogleGenAI | null = null;
 
@@ -116,6 +126,8 @@ export interface SearchDiscoveryResult {
   newsAdded: number;
   contactsAdded: number;
   archivesCreated: number;
+  enginesUsed: string[];
+  candidatesVerified: number;
   aiUsed: boolean;
   message: string;
   syncedAt: string;
@@ -143,14 +155,22 @@ function normalizeSourceType(raw: string | undefined, url = ''): MonitoredSource
   return 'zpravodajstvi';
 }
 
-export async function runSearchDiscovery(queryId?: string): Promise<SearchDiscoveryResult> {
+export async function runSearchDiscovery(
+  queryId?: string,
+  batchSize = 3,
+): Promise<SearchDiscoveryResult> {
   const dashboard = await store.getDashboard();
   const syncedAt = new Date().toISOString();
   const ai = getGeminiClient();
 
+  const safeBatch = Math.min(8, Math.max(1, Math.floor(batchSize)));
+  // Round-robin rotation: always pick the least recently executed active queries first (null lastRunAt first)
   const targets = queryId
     ? dashboard.searchQueries.filter((q) => q.id === queryId)
-    : dashboard.searchQueries.filter((q) => q.active).slice(0, 2);
+    : dashboard.searchQueries
+        .filter((q) => q.active)
+        .sort((a, b) => (a.lastRunAt || '').localeCompare(b.lastRunAt || ''))
+        .slice(0, safeBatch);
 
   if (targets.length === 0) {
     return {
@@ -160,22 +180,10 @@ export async function runSearchDiscovery(queryId?: string): Promise<SearchDiscov
       newsAdded: 0,
       contactsAdded: 0,
       archivesCreated: 0,
+      enginesUsed: [],
+      candidatesVerified: 0,
       aiUsed: false,
       message: 'Žádná aktivní vyhledávací fráze nebyla nalezena.',
-      syncedAt,
-    };
-  }
-
-  if (!ai) {
-    return {
-      queriesExecuted: 0,
-      providersAdded: 0,
-      sourcesAdded: 0,
-      newsAdded: 0,
-      contactsAdded: 0,
-      archivesCreated: 0,
-      aiUsed: false,
-      message: 'AI vyhledávání vyžaduje nakonfigurovaný GEMINI_API_KEY na serveru.',
       syncedAt,
     };
   }
@@ -186,6 +194,8 @@ export async function runSearchDiscovery(queryId?: string): Promise<SearchDiscov
   let newsAdded = 0;
   let contactsAdded = 0;
   let archivesCreated = 0;
+  let candidatesVerified = 0;
+  const enginesUsedSet = new Set<string>();
 
   for (const sq of targets) {
     queriesExecuted += 1;
@@ -196,7 +206,91 @@ export async function runSearchDiscovery(queryId?: string): Promise<SearchDiscov
 
     const currentDash = await store.getDashboard();
     const knownNames = currentDash.providers.map((p) => p.name).join(', ');
+    const knownHosts = new Set<string>();
+    for (const p of currentDash.providers) {
+      try {
+        knownHosts.add(new URL(p.websiteUrl).hostname.toLowerCase().replace(/^www\./, ''));
+      } catch {
+        // ignore invalid URL
+      }
+    }
     const isLinkedInOrSocial = sq.scope === 'linkedin_contacts' || sq.scope === 'social_media';
+
+    // 1. Multi-engine discovery (DuckDuckGo, Bing, Seznam for CZ/SK, Mojeek, Ecosia) + live website verification
+    const multiReport = await searchMultipleEnginesAndVerify({
+      query: sq.query,
+      language: sq.language,
+      region: sq.region,
+      knownHosts,
+      maxVerify: sq.autoAddProviders ? 7 : 4,
+    });
+    for (const eng of multiReport.enginesSucceeded) {
+      enginesUsedSet.add(eng);
+    }
+    candidatesVerified += multiReport.verifiedCandidates.length;
+
+    if (!ai) {
+      // Without GEMINI_API_KEY, still register live-verified fulfillment websites as monitored sources for review
+      for (const cand of multiReport.verifiedCandidates.filter((c) => c.looksLikeFulfillment).slice(0, 3)) {
+        if (await store.hasSourceUrl(cand.url)) continue;
+        try {
+          const { snapshot, plainText, liveFetched } = await fetchAndArchiveUrl(
+            cand.url,
+            `${cand.pageTitle || cand.host} — Nalezeno přes ${cand.engines.join('/')}`,
+            `Nalezeno multi-engine vyhledáváním (${cand.engines.join(', ')}) pro frázi "${sq.query}"\nTitulek: ${cand.pageTitle}\nPopis: ${cand.metaDescription}`,
+          );
+          await store.addArchive(snapshot);
+          archivesCreated += 1;
+          const autoCountry = detectCountryFromWebContent({
+            url: cand.url,
+            title: cand.pageTitle || snapshot.title,
+            text: plainText || cand.textSample,
+            language: snapshot.originalLanguage || sq.language,
+          });
+          await store.addMonitoredSource({
+            id: `src_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
+            providerId: null,
+            providerName: cand.host,
+            name: `${cand.pageTitle || cand.host} (${cand.engines.join('/')})`.slice(0, 160),
+            url: cand.url,
+            sourceType: 'cenik',
+            language: snapshot.originalLanguage || sq.language,
+            region: autoCountry.regionLabel,
+            checkFrequency: 'daily',
+            active: true,
+            lastCheckedAt: syncedAt,
+            lastStatus: liveFetched ? 'ok' : 'warning',
+            lastHttpCode: snapshot.httpStatus,
+            lastArchiveId: snapshot.id,
+            itemsExtracted: 0,
+            notes: `Ověřený kandidát z vyhledávačů ${cand.engines.join(', ')} (fráze „${sq.query}“).`,
+          });
+          qSources += 1;
+          sourcesAdded += 1;
+        } catch {
+          // ignore
+        }
+      }
+      await store.updateSearchQuery(sq.id, {
+        lastRunAt: syncedAt,
+        lastStatus: multiReport.enginesSucceeded.length > 0 ? 'ok' : 'warning',
+        sourcesDiscovered: sq.sourcesDiscovered + qSources,
+      });
+      continue;
+    }
+
+    enginesUsedSet.add('google');
+
+    const verifiedContextBlock =
+      multiReport.verifiedCandidates.length > 0
+        ? [
+            `ŽIVĚ OVĚŘENÉ WEBY Z DALŠÍCH VYHLEDÁVAČŮ (${multiReport.enginesSucceeded.join(', ') || 'multi-engine'}) — PŘEDNOSTNĚ PROVĚŘ A ZAŘAĎ TY, KTERÉ JSOU SKUTEČNÍ FULFILLMENT / 3PL OPERÁTOŘI:`,
+            ...multiReport.verifiedCandidates.map(
+              (c, idx) =>
+                `${idx + 1}. ${c.url} (nalezeno přes: ${c.engines.join(', ')}; HTTP ${c.httpStatus}; fulfillment signál: ${c.looksLikeFulfillment ? 'ANO' : 'NE'})\n   Titulek: ${c.pageTitle}\n   Meta popis: ${c.metaDescription || c.snippet || '—'}\n   Ukázka textu: ${c.textSample.slice(0, 320)}`,
+            ),
+          ].join('\n')
+        : 'Další vyhledávače (DuckDuckGo/Bing/Seznam/Mojeek) pro tuto frázi nevrátily nové neznámé domény — využij naplno Google Search.';
 
     try {
       const interaction = await ai.interactions.create({
@@ -204,16 +298,17 @@ export async function runSearchDiscovery(queryId?: string): Promise<SearchDiscov
         tools: [{ type: 'google_search' }],
         store: false,
         system_instruction:
-          'Jsi autonomní vyhledávací agent pro evropský a globální e-commerce fulfillment. Používej Google Search k vyhledávání v EN, DE, FR, NL, PL i CS — včetně světových logistických veletrhů, firemních sociálních sítí (LinkedIn, Facebook, YouTube, X) a veřejných LinkedIn profilů klíčových osob (CEO, COO, Commercial Director, Head of Sales, Operations Director). Vracej výhradně validní JSON bez komentářů kolem.',
+          'Jsi autonomní vyhledávací a ověřovací agent pro evropský e-commerce fulfillment (3PL). Kombinuješ výsledky z Google Search i živě stažené kandidátní weby z dalších vyhledávačů (DuckDuckGo, Bing, Seznam, Mojeek, Ecosia). Tvým cílem je systematicky zmapovat desítky reálných evropských 3PL / fulfillment operátorů v každé zemi EU. NIKDY nezařazuj samotné balíkové přepravce bez vlastního fulfillmentu, blogy, katalogy, e-shopy s vlastním skladem ani duplicity již sledovaných firem. Vracej výhradně validní JSON bez komentářů kolem.',
         input: [
           `Vyhledávací fráze: "${sq.query}"`,
           `Jazyk vyhledávání: ${sq.language} | Region: ${sq.region} | Zaměření: ${sq.scope}`,
-          `Sledované společnosti: ${knownNames}`,
+          `Již evidované společnosti (NEOPAKUJ JE): ${knownNames}`,
+          verifiedContextBlock,
           'Vrať striktní JSON:',
           '{',
           '  "discoveredProviders": [',
           '    {',
-          '      "name": "Název nového evropského 3PL / fulfillment operátora",',
+          '      "name": "Název nového reálného evropského 3PL / fulfillment operátora",',
           '      "country": "Země sídla v češtině",',
           '      "hqCity": "Město",',
           '      "websiteUrl": "https://...",',
@@ -267,7 +362,7 @@ export async function runSearchDiscovery(queryId?: string): Promise<SearchDiscov
           '    }',
           '  ]',
           '}',
-          `Vrať ${sq.autoAddProviders ? '1 až 3 skutečné nové evropské fulfillment společnosti (ne z výše uvedeného seznamu)' : '0 společností'}, 1 až 3 ověřené zdroje (včetně Facebook/LinkedIn/YouTube stránek firem), ${isLinkedInOrSocial ? '2 až 5 reálných osob na pozicích z LinkedInu' : '0 až 2 reálné kontakty z LinkedInu'} a ${sq.scope === 'linkedin_contacts' ? '0 až 2' : '2 až 3'} aktuální zprávy se skutečnými URL.`,
+          `Vrať ${sq.autoAddProviders ? '2 až 5 skutečných nových evropských fulfillment operátorů (ne z výše uvedeného seznamu, přednostně z výše ověřených domén i z Google Search)' : '0 společností'}, 1 až 4 ověřené zdroje (včetně ceníků, Facebook/LinkedIn/YouTube stránek firem), ${isLinkedInOrSocial ? '2 až 5 reálných osob na pozicích z LinkedInu' : '0 až 2 reálné kontakty z LinkedInu'} a ${sq.scope === 'linkedin_contacts' ? '0 až 2' : '2 až 3'} aktuální zprávy se skutečnými URL.`,
         ].join('\n'),
       });
 
@@ -322,21 +417,37 @@ export async function runSearchDiscovery(queryId?: string): Promise<SearchDiscov
         }>;
       }>(interaction.output_text);
 
-      // 1. Auto-onboard discovered providers if enabled
+      // 1. Auto-onboard discovered providers if enabled (up to 5 verified new operators per query)
       if (sq.autoAddProviders && Array.isArray(parsed?.discoveredProviders)) {
-        for (const dp of parsed.discoveredProviders.slice(0, 3)) {
+        for (const dp of parsed.discoveredProviders.slice(0, 5)) {
           if (!dp.name?.trim() || !dp.websiteUrl || !/^https?:\/\//i.test(dp.websiteUrl)) continue;
           const existing = await store.findProviderByNameOrHost(dp.name, dp.websiteUrl);
           if (existing) continue;
 
           try {
-            const { snapshot, liveFetched } = await fetchAndArchiveUrl(
+            const { snapshot, plainText, liveFetched } = await fetchAndArchiveUrl(
               dp.websiteUrl,
               `${dp.name} — Automaticky objevený operátor`,
               `Automaticky objeveno přes AI frázi "${sq.query}"\nSpolečnost: ${dp.name} (${dp.country || 'Evropa'})\nWeb: ${dp.websiteUrl}\nPopis: ${dp.summary || ''}`,
             );
             await store.addArchive(snapshot);
             archivesCreated += 1;
+
+            const webDetectedCountry = detectCountryFromWebContent({
+              url: dp.websiteUrl,
+              title: snapshot.title || dp.name,
+              text: plainText,
+              language: snapshot.originalLanguage || sq.language,
+              providerCountry: dp.country || null,
+            });
+            const normalizedCountry =
+              dp.country && dp.country.trim()
+                ? normalizeCountryToCodebook(dp.country, 'EU')
+                : webDetectedCountry;
+            const resolvedCountry =
+              normalizedCountry.code !== 'EU' && normalizedCountry.code !== 'GLOBAL'
+                ? normalizedCountry
+                : webDetectedCountry;
 
             const provId = `prov_${crypto.randomUUID().replace(/-/g, '').slice(0, 8)}`;
             const pick = Number(dp.estimatedPickPackEur) > 0 ? Number(dp.estimatedPickPackEur) : 1.75;
@@ -345,13 +456,10 @@ export async function runSearchDiscovery(queryId?: string): Promise<SearchDiscov
             const provider: Provider = {
               id: provId,
               name: dp.name.trim().slice(0, 120),
-              country: (dp.country || 'Evropa').trim().slice(0, 80),
-              hqCity: (dp.hqCity || dp.country || 'EU').trim().slice(0, 100),
+              country: resolvedCountry.nameCs,
+              hqCity: (dp.hqCity || resolvedCountry.nameCs).trim().slice(0, 100),
               websiteUrl: dp.websiteUrl.trim(),
-              countriesServed:
-                Array.isArray(dp.countriesServed) && dp.countriesServed.length > 0
-                  ? dp.countriesServed.slice(0, 10)
-                  : ['DE', 'EU'],
+              countriesServed: normalizeCountriesServed(dp.countriesServed, resolvedCountry.code),
               warehouseCount: Number(dp.warehouseCount) > 0 ? Number(dp.warehouseCount) : 2,
               totalAreaSqm: 20000,
               minOrdersMonthly: 500,
@@ -423,8 +531,8 @@ export async function runSearchDiscovery(queryId?: string): Promise<SearchDiscov
                 name: `${provider.name} — Oficiální web (AI objev)`,
                 url: dp.websiteUrl.trim(),
                 sourceType: 'cenik',
-                language: sq.language,
-                region: provider.country,
+                language: snapshot.originalLanguage || sq.language,
+                region: resolvedCountry.regionLabel,
                 checkFrequency: 'daily',
                 active: true,
                 lastCheckedAt: syncedAt,
@@ -436,6 +544,21 @@ export async function runSearchDiscovery(queryId?: string): Promise<SearchDiscov
               });
               qSources += 1;
               sourcesAdded += 1;
+            }
+
+            // Immediately run complete deep research on every newly discovered operator:
+            // website pricing pages, social profiles, contacts, reviews, clients, shipping & news
+            try {
+              const deep = await runFullOperatorResearch(provId);
+              qSources += deep.sourcesAdded;
+              sourcesAdded += deep.sourcesAdded;
+              qContacts += deep.contactsAdded;
+              contactsAdded += deep.contactsAdded;
+              qNews += deep.newsAdded;
+              newsAdded += deep.newsAdded;
+              archivesCreated += deep.archivesCreated;
+            } catch (deepErr) {
+              console.warn(`[Discovery] Deep research warning for ${provider.name}:`, deepErr);
             }
           } catch (err) {
             console.warn(`[Discovery] Skipped provider ${dp.name}:`, err);
@@ -449,7 +572,7 @@ export async function runSearchDiscovery(queryId?: string): Promise<SearchDiscov
           if (!ds.url || !/^https?:\/\//i.test(ds.url) || !ds.name?.trim()) continue;
           if (await store.hasSourceUrl(ds.url)) continue;
           try {
-            const { snapshot, liveFetched } = await fetchAndArchiveUrl(
+            const { snapshot, plainText, liveFetched } = await fetchAndArchiveUrl(
               ds.url,
               ds.name.trim(),
               `Prověřený zdroj z AI fráze "${sq.query}": ${ds.name}\nURL: ${ds.url}\n${ds.notes || ''}`,
@@ -457,15 +580,23 @@ export async function runSearchDiscovery(queryId?: string): Promise<SearchDiscov
             await store.addArchive(snapshot);
             archivesCreated += 1;
 
+            const srcCountry = detectCountryFromWebContent({
+              url: ds.url,
+              title: snapshot.title || ds.name,
+              text: plainText,
+              language: ds.language || snapshot.originalLanguage || sq.language,
+              providerCountry: ds.region || null,
+            });
+
             await store.addMonitoredSource({
               id: `src_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
               providerId: null,
-              providerName: ds.region || 'Globální zdroj',
+              providerName: srcCountry.nameCs,
               name: ds.name.trim().slice(0, 200),
               url: ds.url.trim(),
               sourceType: normalizeSourceType(ds.sourceType, ds.url),
-              language: ds.language || sq.language,
-              region: ds.region || sq.region,
+              language: ds.language || snapshot.originalLanguage || sq.language,
+              region: srcCountry.regionLabel,
               checkFrequency: 'daily',
               active: true,
               lastCheckedAt: syncedAt,
@@ -667,6 +798,9 @@ export async function runSearchDiscovery(queryId?: string): Promise<SearchDiscov
     }
   }
 
+  const enginesList = Array.from(enginesUsedSet);
+  const enginesText = enginesList.length > 0 ? enginesList.join(', ') : 'multi-engine';
+
   return {
     queriesExecuted,
     providersAdded,
@@ -674,8 +808,12 @@ export async function runSearchDiscovery(queryId?: string): Promise<SearchDiscov
     newsAdded,
     contactsAdded,
     archivesCreated,
-    aiUsed: true,
-    message: `AI prohledávání dokončeno (${queriesExecuted} frází): doplněno ${providersAdded} operátorů, ${contactsAdded} kontaktů z LinkedInu, ${sourcesAdded} zdrojů, ${newsAdded} zpráv a ${archivesCreated} archivních kopií.`,
+    enginesUsed: enginesList,
+    candidatesVerified,
+    aiUsed: Boolean(ai),
+    message: ai
+      ? `Multi-engine AI prohledávání dokončeno (${queriesExecuted} frází | vyhledávače: ${enginesText} | prověřeno ${candidatesVerified} webů): doplněno ${providersAdded} operátorů, ${contactsAdded} kontaktů, ${sourcesAdded} zdrojů, ${newsAdded} zpráv a ${archivesCreated} archivních kopií.`
+      : `Multi-engine crawler dokončen (${queriesExecuted} frází | vyhledávače: ${enginesText} | prověřeno ${candidatesVerified} webů): zařazeno ${sourcesAdded} ověřených zdrojů. Pro plné AI vytěžování ceníků a automatické přidávání operátorů nastavte GEMINI_API_KEY.`,
     syncedAt,
   };
 }
@@ -817,18 +955,11 @@ export async function runAgentSync(options?: {
   sourceId?: string;
   providerId?: string;
   customTopic?: string;
+  onlyDueSources?: boolean;
+  isScheduled?: boolean;
 }): Promise<SyncRunResult> {
   const dashboard = await store.getDashboard();
   const syncedAt = new Date().toISOString();
-
-  let targetSources = dashboard.sources.filter((s) => s.active);
-  if (options?.sourceId) {
-    targetSources = dashboard.sources.filter((s) => s.id === options.sourceId);
-  } else if (options?.providerId) {
-    targetSources = dashboard.sources.filter(
-      (s) => s.providerId === options.providerId || s.providerId === null,
-    );
-  }
 
   let sourcesChecked = 0;
   let archivesCreated = 0;
@@ -837,51 +968,27 @@ export async function runAgentSync(options?: {
   let providersAdded = 0;
   let sourcesAdded = 0;
 
-  // 1. Archive active monitored sources (up to 4 per manual run for responsive latency, or exact 1 when sourceId specified)
-  const sourcesToFetch = options?.sourceId ? targetSources : targetSources.slice(0, 4);
-  for (const src of sourcesToFetch) {
-    const fallbackNote = [
-      `Automatická kontrola zdroje: ${src.name}`,
-      `Operátor: ${src.providerName}`,
-      `URL: ${src.url}`,
-      `Kontrolováno: ${syncedAt}`,
-      `Poznámka: ${src.notes}`,
-    ].join('\n');
+  // 1. Check ALL matching active monitored sources concurrently (never capped at 4)
+  //    Also auto-extracts price changes on 'cenik' sources into new versioned price lists
+  const sweep = await runAllSourcesSweep({
+    sourceId: options?.sourceId,
+    providerId: options?.providerId,
+    onlyDue: options?.onlyDueSources === true,
+    extractPriceChanges: true,
+  });
+  sourcesChecked += sweep.sourcesChecked;
+  archivesCreated += sweep.archivesCreated;
 
+  // If syncing a specific provider, also run complete deep research (pricing pages, socials, contacts, reviews, shipping)
+  if (options?.providerId && !options?.sourceId) {
     try {
-      const { snapshot, liveFetched } = await fetchAndArchiveUrl(src.url, src.name, fallbackNote);
-      await store.addArchive(snapshot);
-      archivesCreated += 1;
-      sourcesChecked += 1;
-
-      await store.updateSourceCheck(src.id, {
-        lastCheckedAt: syncedAt,
-        lastStatus: liveFetched ? 'ok' : 'warning',
-        lastHttpCode: snapshot.httpStatus,
-        lastArchiveId: snapshot.id,
-      });
-
-      await store.recordChange({
-        entityType: 'source',
-        entityId: src.id,
-        providerId: src.providerId,
-        providerName: src.providerName,
-        action: 'synced',
-        fieldName: 'last_checked_at',
-        oldValue: src.lastCheckedAt || 'Nikdy',
-        newValue: syncedAt,
-        summary: `Zdroj „${src.name}“ prověřen a archivován (HTTP ${snapshot.httpStatus}, ${(snapshot.byteSize / 1024).toFixed(1)} KB).`,
-        sourceUrl: src.url,
-        archiveId: snapshot.id,
-      });
+      const deep = await runFullOperatorResearch(options.providerId);
+      sourcesAdded += deep.sourcesAdded;
+      feesAdded += deep.feesAdded;
+      newsAdded += deep.newsAdded;
+      archivesCreated += deep.archivesCreated;
     } catch (err) {
-      sourcesChecked += 1;
-      await store.updateSourceCheck(src.id, {
-        lastCheckedAt: syncedAt,
-        lastStatus: 'error',
-        lastHttpCode: 0,
-      });
-      console.warn(`[Sync] Source check error for ${src.url}:`, err);
+      console.warn(`[Sync] Deep operator research warning for ${options.providerId}:`, err);
     }
   }
 
@@ -1137,7 +1244,7 @@ export async function runAgentSync(options?: {
       };
     }
 
-    // 3. On full daily/manual sync, also execute 1 active AI discovery search phrase to auto-discover new providers & sources
+    // 3. On full scheduled or manual sync, rotate discovery + automated contacts/clients/shipping enrichment
     if (!options?.sourceId && !options?.providerId && !options?.customTopic) {
       const nextDiscoveryQuery = dashboard.searchQueries
         .filter((q) => q.active && q.autoAddProviders)
@@ -1148,6 +1255,29 @@ export async function runAgentSync(options?: {
         sourcesAdded += disc.sourcesAdded;
         newsAdded += disc.newsAdded;
         archivesCreated += disc.archivesCreated;
+      }
+
+      if (options?.isScheduled) {
+        // Pick the least-recently-updated operator for rotating deep refresh (socials, pricing, contacts, reviews, clients, shipping)
+        const staleProvider = [...dashboard.providers].sort((a, b) =>
+          (a.updatedAt || '').localeCompare(b.updatedAt || ''),
+        )[0];
+        if (staleProvider) {
+          try {
+            const deep = await runFullOperatorResearch(staleProvider.id);
+            sourcesAdded += deep.sourcesAdded;
+            feesAdded += deep.feesAdded;
+            newsAdded += deep.newsAdded;
+            archivesCreated += deep.archivesCreated;
+          } catch (err) {
+            console.warn(`[Sync] Scheduled deep refresh skipped for ${staleProvider.name}:`, err);
+          }
+        }
+        try {
+          await verifyClientsWithAI();
+        } catch (err) {
+          console.warn('[Sync] Scheduled client verification warning:', err);
+        }
       }
     }
   }
@@ -1161,15 +1291,15 @@ export async function runAgentSync(options?: {
     sourcesAdded,
     aiUsed,
     message: aiUsed
-      ? `Synchronizace dokončena: prověřeno ${sourcesChecked} zdrojů, přidáno ${providersAdded} nových operátorů, ${sourcesAdded} zdrojů, ${newsAdded} zpráv, ${feesAdded} poplatků a ${archivesCreated} archivních kopií.`
-      : `Synchronizace zdrojů dokončena: prověřeno ${sourcesChecked} zdrojů a uloženo ${archivesCreated} archivních kopií.`,
+      ? `Synchronizace dokončena: prověřeno ${sourcesChecked} zdrojů (změněno ${sweep.sourcesChanged}, cenových aktualizací ${sweep.pricesUpdated}), přidáno ${providersAdded} nových operátorů, ${sourcesAdded} zdrojů, ${newsAdded} zpráv, ${feesAdded} poplatků a ${archivesCreated} archivních kopií.`
+      : `Synchronizace zdrojů dokončena: prověřeno ${sourcesChecked} zdrojů (změněno ${sweep.sourcesChanged}) a uloženo ${archivesCreated} archivních kopií.`,
     syncedAt,
   };
 }
 
 export async function researchAndAddProvider(params: {
   name: string;
-  country: string;
+  country?: string;
   websiteUrl: string;
 }): Promise<{ provider: Provider; message: string }> {
   const ai = getGeminiClient();
@@ -1179,18 +1309,26 @@ export async function researchAndAddProvider(params: {
   const { snapshot, plainText } = await fetchAndArchiveUrl(
     params.websiteUrl,
     `${params.name} — Web a ceník`,
-    `Operátor: ${params.name}\nZemě: ${params.country}\nWeb: ${params.websiteUrl}`,
+    `Operátor: ${params.name}\nWeb: ${params.websiteUrl}`,
   );
   await store.addArchive(snapshot);
 
-  let hqCity = params.country;
-  let countriesServed = ['DE', 'AT', 'CZ', 'PL'];
+  let detectedCountry = detectCountryFromWebContent({
+    url: params.websiteUrl,
+    title: snapshot.title || params.name,
+    text: plainText,
+    language: snapshot.originalLanguage,
+    providerCountry: params.country || null,
+  });
+
+  let hqCity = detectedCountry.nameCs;
+  let countriesServed = normalizeCountriesServed([detectedCountry.code], detectedCountry.code);
   let warehouseCount = 2;
   let totalAreaSqm = 15000;
   let minOrdersMonthly = 500;
   let slaCutoff = '15:00 CET';
   let integrations = ['Shopify', 'WooCommerce', 'REST API'];
-  let summary = `Evropský fulfillment operátor ${params.name} (${params.country}).`;
+  let summary = `Evropský fulfillment operátor ${params.name} (${detectedCountry.nameCs}).`;
   let priceNums = {
     inbound: 11.5,
     storage_pallet: 13.0,
@@ -1217,12 +1355,13 @@ export async function researchAndAddProvider(params: {
         tools: [{ type: 'google_search' }],
         store: false,
         system_instruction:
-          'Jsi expert na evropský 3PL a e-commerce fulfillment. Použij Google Search pro reálná data o operátorovi a vrať čistý JSON v češtině.',
+          'Jsi expert na evropský 3PL a e-commerce fulfillment. Použij Google Search pro reálná data o operátorovi, automaticky urči zemi jeho sídla (ISO alpha-2 kód i český název) a vrať čistý JSON v češtině.',
         input: [
-          `Analyzuj evropského fulfillment operátora "${params.name}" (${params.country}, web ${params.websiteUrl}).`,
+          `Analyzuj evropského fulfillment operátora "${params.name}" (web ${params.websiteUrl}).`,
           `Výňatek z webu: ${plainText.slice(0, 1800)}`,
           'Vrať JSON:',
           '{',
+          '  "country": "ISO kód nebo název země sídla (např. DE, CZ, NL, PL, FR)",',
           '  "hqCity": "město sídla",',
           '  "countriesServed": ["CZ", "DE", ...],',
           '  "warehouseCount": 3,',
@@ -1238,6 +1377,7 @@ export async function researchAndAddProvider(params: {
       });
 
       const parsed = parseJsonFromText<{
+        country?: string;
         hqCity?: string;
         countriesServed?: string[];
         warehouseCount?: number;
@@ -1251,9 +1391,15 @@ export async function researchAndAddProvider(params: {
       }>(interaction.output_text);
 
       if (parsed) {
+        if (parsed.country?.trim()) {
+          const aiCountry = normalizeCountryToCodebook(parsed.country, 'EU');
+          if (aiCountry.code !== 'EU' && aiCountry.code !== 'GLOBAL') {
+            detectedCountry = aiCountry;
+          }
+        }
         if (parsed.hqCity) hqCity = parsed.hqCity;
         if (Array.isArray(parsed.countriesServed) && parsed.countriesServed.length) {
-          countriesServed = parsed.countriesServed;
+          countriesServed = normalizeCountriesServed(parsed.countriesServed, detectedCountry.code);
         }
         if (typeof parsed.warehouseCount === 'number') warehouseCount = parsed.warehouseCount;
         if (typeof parsed.totalAreaSqm === 'number') totalAreaSqm = parsed.totalAreaSqm;
@@ -1287,7 +1433,7 @@ export async function researchAndAddProvider(params: {
   const provider: Provider = {
     id,
     name: params.name,
-    country: params.country,
+    country: detectedCountry.nameCs,
     hqCity,
     websiteUrl: params.websiteUrl,
     countriesServed,
@@ -1357,6 +1503,8 @@ export async function researchAndAddProvider(params: {
     name: `${provider.name} — Hlavní web & ceník`,
     url: params.websiteUrl,
     sourceType: 'cenik',
+    language: snapshot.originalLanguage || 'EN',
+    region: detectedCountry.regionLabel,
     checkFrequency: 'daily',
     active: true,
     lastCheckedAt: now,
@@ -1367,9 +1515,18 @@ export async function researchAndAddProvider(params: {
     notes: 'Automaticky přidaný zdroj při založení operátora.',
   });
 
+  // Immediately run complete automated research on the newly added operator
+  let deepMsg = '';
+  try {
+    const deep = await runFullOperatorResearch(id);
+    deepMsg = ` Kompletní rešerše doplnila ${deep.sourcesAdded} zdrojů (ceníky, sociální sítě), ${deep.contactsAdded} kontaktů, ${deep.reviewsAdded} recenzí a ${deep.shippingRatesAdded} tarifů dopravy.`;
+  } catch (err) {
+    console.warn(`[Agent] Post-onboarding deep research warning for ${provider.name}:`, err);
+  }
+
   return {
     provider,
-    message: `Operátor ${provider.name} byl přidán, archivován a zařazen do denního monitoringu.`,
+    message: `Operátor ${provider.name} (${detectedCountry.regionLabel}) byl přidán, archivován a zařazen do průběžného monitoringu.${deepMsg}`,
   };
 }
 

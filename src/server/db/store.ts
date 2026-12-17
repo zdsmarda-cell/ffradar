@@ -15,6 +15,7 @@ import type {
   MonitoredSource,
   NewsItem,
   OverviewPayload,
+  PriceListVersion,
   Provider,
   ProviderDetailPayload,
   SearchQuerySource,
@@ -29,6 +30,10 @@ import {
   type StoredSessionRecord,
   type StoredUserRecord,
 } from '../services/auth.ts';
+import {
+  buildInitialPriceListVersions,
+  buildNextPriceListVersion,
+} from '../services/priceListService.ts';
 import { detectLanguageCode } from '../services/translator.ts';
 import {
   mapArchiveRow,
@@ -38,6 +43,7 @@ import {
   mapHiddenFeeRow,
   mapHistoryRow,
   mapNewsRow,
+  mapPriceListVersionRow,
   mapPriceRow,
   mapProviderRow,
   mapReportRow,
@@ -68,6 +74,7 @@ interface PersistedState {
   archives: ArchivedSnapshot[];
   changeHistory: ChangeHistoryEntry[];
   weeklyReports: WeeklyReportRecord[];
+  priceListVersions?: PriceListVersion[];
   users?: StoredUserRecord[];
   sessions?: StoredSessionRecord[];
 }
@@ -261,6 +268,9 @@ class FulfillmentStore implements AuthPersistenceAdapter {
           await this.syncStateToMariaDb();
           await this.bumpDbDataVersion();
         }
+        // Automatically hydrate any newly added default country discovery queries & baseline price list versions in MariaDB
+        await this.ensureDefaultDiscoveryQueriesInMariaDb();
+        await this.ensurePriceListVersionsInMariaDb();
         // Keep MariaDB as single source of truth; do not preload all tables into RAM on boot
         this.clearInMemoryState();
         this.initialized = true;
@@ -284,11 +294,13 @@ class FulfillmentStore implements AuthPersistenceAdapter {
     const loaded = await this.loadLocalState();
     if (!loaded) {
       await this.seedInitialData();
+      this.ensurePriceListVersionsInLocalState();
       await this.saveLocalState();
     } else {
       const hydrated = await this.hydrateMissingSeedRecords();
       const archivesUpdated = await this.ensureSeedArchiveFilesExist();
-      if (hydrated || archivesUpdated) {
+      const versionsUpdated = this.ensurePriceListVersionsInLocalState();
+      if (hydrated || archivesUpdated || versionsUpdated) {
         await this.saveLocalState();
       }
     }
@@ -337,7 +349,8 @@ class FulfillmentStore implements AuthPersistenceAdapter {
         (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(last_run_at), '')) FROM search_queries),
         (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(fetched_at), '')) FROM archives),
         (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(changed_at), '')) FROM change_history),
-        (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(created_at), '')) FROM weekly_reports)
+        (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(created_at), '')) FROM weekly_reports),
+        (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(created_at), '')) FROM price_list_versions)
       ) AS fp
     `);
     const row = (rows as Array<{ fp?: string }>)[0];
@@ -1140,6 +1153,94 @@ class FulfillmentStore implements AuthPersistenceAdapter {
     );
   }
 
+  private async upsertPriceListVersionSql(v: PriceListVersion): Promise<void> {
+    if (!this.pool) return;
+    await this.pool.execute(
+      `INSERT INTO price_list_versions (id, provider_id, version_number, version_label, effective_date, source_url, source_name, archive_id, items_json, diffs_json, change_summary, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON DUPLICATE KEY UPDATE version_label=VALUES(version_label), effective_date=VALUES(effective_date), source_url=VALUES(source_url), source_name=VALUES(source_name), archive_id=VALUES(archive_id), items_json=VALUES(items_json), diffs_json=VALUES(diffs_json), change_summary=VALUES(change_summary)`,
+      [
+        v.id,
+        v.providerId,
+        v.versionNumber,
+        v.versionLabel,
+        v.effectiveDate,
+        v.sourceUrl,
+        v.sourceName,
+        v.archiveId,
+        JSON.stringify(v.items),
+        JSON.stringify(v.diffsFromPrevious),
+        v.changeSummary,
+        toMysqlDatetime(v.createdAt),
+      ],
+    );
+  }
+
+  private async ensureDefaultDiscoveryQueriesInMariaDb(): Promise<void> {
+    if (!this.pool) return;
+    const seed = buildSeedData();
+    const [rows] = await this.pool.query('SELECT id FROM search_queries');
+    const existingIds = new Set((rows as Array<{ id: string }>).map((r) => String(r.id)));
+    let added = 0;
+    for (const sq of seed.searchQueries) {
+      if (!existingIds.has(sq.id)) {
+        await this.upsertSearchQuerySql(sq);
+        added += 1;
+      }
+    }
+    if (added > 0) {
+      await this.bumpDbDataVersion();
+    }
+  }
+
+  private async ensurePriceListVersionsInMariaDb(): Promise<void> {
+    if (!this.pool) return;
+    const [[provRows], [priceRows], [histRows], [existingRows]] = await Promise.all([
+      this.pool.query('SELECT * FROM providers'),
+      this.pool.query('SELECT * FROM service_prices'),
+      this.pool.query("SELECT * FROM change_history WHERE entity_type = 'price'"),
+      this.pool.query('SELECT DISTINCT provider_id FROM price_list_versions'),
+    ]);
+    const hasVersions = new Set(
+      (existingRows as Array<{ provider_id: string }>).map((r) => String(r.provider_id)),
+    );
+    const providers = (provRows as Array<Record<string, unknown>>).map(mapProviderRow);
+    const allPrices = (priceRows as Array<Record<string, unknown>>).map(mapPriceRow);
+    const priceHistory = (histRows as Array<Record<string, unknown>>).map(mapHistoryRow);
+
+    let inserted = 0;
+    for (const prov of providers) {
+      if (hasVersions.has(prov.id)) continue;
+      const pPrices = allPrices.filter((p) => p.providerId === prov.id);
+      const versions = buildInitialPriceListVersions(prov, pPrices, priceHistory);
+      for (const ver of versions) {
+        await this.upsertPriceListVersionSql(ver);
+        inserted += 1;
+      }
+    }
+    if (inserted > 0) {
+      await this.bumpDbDataVersion();
+    }
+  }
+
+  private ensurePriceListVersionsInLocalState(): boolean {
+    if (!this.state.priceListVersions) {
+      this.state.priceListVersions = [];
+    }
+    let changed = false;
+    for (const prov of this.state.providers) {
+      const hasAny = this.state.priceListVersions.some((v) => v.providerId === prov.id);
+      if (hasAny) continue;
+      const pPrices = this.state.prices.filter((p) => p.providerId === prov.id);
+      const versions = buildInitialPriceListVersions(prov, pPrices, this.state.changeHistory);
+      if (versions.length > 0) {
+        this.state.priceListVersions.push(...versions);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   private async persistLocalIfNeeded(): Promise<void> {
     if (this.engine === 'local_json') {
       await this.saveLocalState();
@@ -1593,6 +1694,7 @@ class FulfillmentStore implements AuthPersistenceAdapter {
 
         const [
           [prices],
+          [priceListVersions],
           [shippingRates],
           [hiddenFees],
           [reviews],
@@ -1603,6 +1705,10 @@ class FulfillmentStore implements AuthPersistenceAdapter {
           [history],
         ] = await Promise.all([
           this.pool.query('SELECT * FROM service_prices WHERE provider_id = ?', [providerId]),
+          this.pool.query(
+            'SELECT * FROM price_list_versions WHERE provider_id = ? ORDER BY version_number DESC',
+            [providerId],
+          ),
           this.pool.query(
             'SELECT * FROM shipping_rates WHERE provider_id = ? ORDER BY destination_country ASC, price_up_to_2kg_eur ASC',
             [providerId],
@@ -1634,6 +1740,9 @@ class FulfillmentStore implements AuthPersistenceAdapter {
         return {
           provider: mapProviderRow(rawProv),
           prices: (prices as Array<Record<string, unknown>>).map(mapPriceRow),
+          priceListVersions: (priceListVersions as Array<Record<string, unknown>>).map(
+            mapPriceListVersionRow,
+          ),
           shippingRates: (shippingRates as Array<Record<string, unknown>>).map(mapShippingRateRow),
           hiddenFees: (hiddenFees as Array<Record<string, unknown>>).map(mapHiddenFeeRow),
           reviews: (reviews as Array<Record<string, unknown>>).map(mapReviewRow),
@@ -1650,6 +1759,9 @@ class FulfillmentStore implements AuthPersistenceAdapter {
       return {
         provider,
         prices: this.state.prices.filter((p) => p.providerId === providerId),
+        priceListVersions: (this.state.priceListVersions || [])
+          .filter((v) => v.providerId === providerId)
+          .sort((a, b) => b.versionNumber - a.versionNumber),
         shippingRates: this.state.shippingRates.filter((r) => r.providerId === providerId),
         hiddenFees: this.state.hiddenFees.filter((f) => f.providerId === providerId),
         reviews: this.state.reviews.filter((r) => r.providerId === providerId),
@@ -1668,6 +1780,66 @@ class FulfillmentStore implements AuthPersistenceAdapter {
           .slice(0, 30),
       };
     });
+  }
+
+  async getProviderPriceListVersions(providerId: string): Promise<PriceListVersion[]> {
+    return this.cachedQuery(`plv:list:${providerId}`, async () => {
+      if (this.pool) {
+        const [rows] = await this.pool.query(
+          'SELECT * FROM price_list_versions WHERE provider_id = ? ORDER BY version_number DESC',
+          [providerId],
+        );
+        return (rows as Array<Record<string, unknown>>).map(mapPriceListVersionRow);
+      }
+      return (this.state.priceListVersions || [])
+        .filter((v) => v.providerId === providerId)
+        .sort((a, b) => b.versionNumber - a.versionNumber);
+    });
+  }
+
+  async getPriceListVersionForDownload(
+    providerId: string,
+    versionIdOrLatest: string,
+  ): Promise<{ provider: Provider; version: PriceListVersion } | null> {
+    const detail = await this.getProviderDetail(providerId);
+    if (!detail) return null;
+    const version =
+      versionIdOrLatest === 'latest'
+        ? detail.priceListVersions[0]
+        : detail.priceListVersions.find((v) => v.id === versionIdOrLatest);
+    if (!version) return null;
+    return { provider: detail.provider, version };
+  }
+
+  async createPriceListVersionSnapshot(params: {
+    providerId: string;
+    sourceUrl?: string;
+    sourceName?: string;
+    archiveId?: string | null;
+    note?: string;
+  }): Promise<PriceListVersion | null> {
+    await this.ensureDbStateSyncedForMutation();
+    const provider = this.state.providers.find((p) => p.id === params.providerId);
+    if (!provider) return null;
+    const currentPrices = this.state.prices.filter((p) => p.providerId === params.providerId);
+    if (currentPrices.length === 0) return null;
+
+    const existingVersions = await this.getProviderPriceListVersions(params.providerId);
+    const latestPrev = existingVersions[0];
+    const nextVer = buildNextPriceListVersion({
+      providerId: params.providerId,
+      previousVersion: latestPrev,
+      currentPrices,
+      sourceUrl: params.sourceUrl || currentPrices[0]?.sourceUrl || provider.sourceUrl,
+      sourceName: params.sourceName || currentPrices[0]?.sourceName || provider.sourceName,
+      archiveId: params.archiveId ?? currentPrices[0]?.archiveId ?? provider.archiveId,
+      note: params.note,
+    });
+    if (!this.state.priceListVersions) this.state.priceListVersions = [];
+    this.state.priceListVersions.unshift(nextVer);
+    await this.upsertPriceListVersionSql(nextVer);
+    await this.persistLocalIfNeeded();
+    return nextVer;
   }
 
   async getDashboard(): Promise<DashboardPayload> {
@@ -1860,6 +2032,12 @@ class FulfillmentStore implements AuthPersistenceAdapter {
         newValue: newVal,
         summary: `Aktualizována cena služby ${existing.serviceLabel} u ${providerName}.`,
         sourceUrl,
+        archiveId: existing.archiveId,
+      });
+      await this.createPriceListVersionSnapshot({
+        providerId,
+        sourceUrl,
+        sourceName,
         archiveId: existing.archiveId,
       });
     }
@@ -2097,6 +2275,68 @@ class FulfillmentStore implements AuthPersistenceAdapter {
     return report;
   }
 
+  async addReview(review: CustomerReview, providerName?: string): Promise<CustomerReview> {
+    await this.ensureDbStateSyncedForMutation();
+    const provName =
+      providerName ||
+      this.state.providers.find((p) => p.id === review.providerId)?.name ||
+      review.providerId;
+    const existing = this.state.reviews.find(
+      (r) =>
+        r.providerId === review.providerId &&
+        r.platform.toLowerCase() === review.platform.toLowerCase(),
+    );
+    if (existing) {
+      const oldRating = existing.rating;
+      Object.assign(existing, {
+        rating: review.rating,
+        reviewCount: review.reviewCount,
+        summary: review.summary,
+        pros: review.pros,
+        cons: review.cons,
+        sentiment: review.sentiment,
+        publishedDate: review.publishedDate,
+        sourceUrl: review.sourceUrl,
+        archiveId: review.archiveId ?? existing.archiveId,
+        updatedAt: review.updatedAt,
+      });
+      await this.upsertReviewSql(existing);
+      if (oldRating !== review.rating) {
+        await this.recordChange({
+          entityType: 'review',
+          entityId: existing.id,
+          providerId: review.providerId,
+          providerName: provName,
+          action: 'updated',
+          fieldName: `Hodnocení (${review.platform})`,
+          oldValue: `${oldRating.toFixed(1)} / 5`,
+          newValue: `${review.rating.toFixed(1)} / 5`,
+          summary: `Aktualizováno hodnocení ${provName} na ${review.platform} (${review.rating.toFixed(1)}/5).`,
+          sourceUrl: review.sourceUrl,
+          archiveId: review.archiveId,
+        });
+      }
+      await this.persistLocalIfNeeded();
+      return existing;
+    }
+    this.state.reviews.unshift(review);
+    await this.upsertReviewSql(review);
+    await this.recordChange({
+      entityType: 'review',
+      entityId: review.id,
+      providerId: review.providerId,
+      providerName: provName,
+      action: 'created',
+      fieldName: `Recenze (${review.platform})`,
+      oldValue: '—',
+      newValue: `${review.rating.toFixed(1)} / 5 (${review.reviewCount})`,
+      summary: `Přidány zákaznické recenze ${provName} z platformy ${review.platform}.`,
+      sourceUrl: review.sourceUrl,
+      archiveId: review.archiveId,
+    });
+    return review;
+  }
+
   async addProviderWithPrices(provider: Provider, prices: ServicePrice[]): Promise<Provider> {
     await this.ensureDbStateSyncedForMutation();
     this.state.providers.push(provider);
@@ -2117,6 +2357,13 @@ class FulfillmentStore implements AuthPersistenceAdapter {
       summary: `Přidán nový fulfillment operátor ${provider.name} včetně ceníku.`,
       sourceUrl: provider.sourceUrl,
       archiveId: provider.archiveId,
+    });
+    await this.createPriceListVersionSnapshot({
+      providerId: provider.id,
+      sourceUrl: provider.sourceUrl,
+      sourceName: provider.sourceName,
+      archiveId: provider.archiveId,
+      note: 'Výchozí verze ceníku při zařazení operátora.',
     });
     return provider;
   }

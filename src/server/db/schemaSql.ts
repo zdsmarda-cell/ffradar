@@ -281,4 +281,20 @@ CREATE TABLE IF NOT EXISTS app_meta (
   meta_value VARCHAR(255) NOT NULL,
   updated_at DATETIME NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS price_list_versions (
+  id VARCHAR(64) PRIMARY KEY,
+  provider_id VARCHAR(64) NOT NULL,
+  version_number INT NOT NULL,
+  version_label VARCHAR(120) NOT NULL,
+  effective_date VARCHAR(32) NOT NULL,
+  source_url TEXT NOT NULL,
+  source_name VARCHAR(255) NOT NULL,
+  archive_id VARCHAR(64) NULL,
+  items_json JSON NOT NULL,
+  diffs_json JSON NOT NULL,
+  change_summary TEXT NOT NULL,
+  created_at DATETIME NOT NULL,
+  INDEX idx_plv_provider (provider_id, version_number)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 `;
