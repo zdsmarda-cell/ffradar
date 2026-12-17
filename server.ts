@@ -121,6 +121,53 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
+  const configuredCorsOrigins = new Set(
+    [
+      ...(process.env.CORS_ORIGINS || '').split(','),
+      process.env.APP_URL || '',
+    ]
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((s) => {
+        try {
+          return new URL(s).origin;
+        } catch {
+          return '';
+        }
+      })
+      .filter(Boolean),
+  );
+
+  app.use((req, res, next) => {
+    const originHeader = req.headers.origin;
+    if (originHeader) {
+      try {
+        const parsedOrigin = new URL(originHeader);
+        const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+        const serverHostname = hostHeader.split(':')[0].toLowerCase();
+        const isSameHostname =
+          Boolean(serverHostname) && parsedOrigin.hostname.toLowerCase() === serverHostname;
+        const isAllowedOrigin =
+          (parsedOrigin.protocol === 'https:' || parsedOrigin.protocol === 'http:') &&
+          (isSameHostname || configuredCorsOrigins.has(parsedOrigin.origin));
+
+        if (isAllowedOrigin) {
+          res.setHeader('Access-Control-Allow-Origin', parsedOrigin.origin);
+          res.setHeader('Vary', 'Origin');
+          res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+        }
+      } catch {
+        // Ignore malformed Origin header
+      }
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.get('/api/dashboard', async (_req, res) => {
     try {
       const payload = await store.getDashboard();

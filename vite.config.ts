@@ -2,10 +2,20 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
-import {defineConfig} from 'vite';
+import {defineConfig, loadEnv} from 'vite';
 
-export default defineConfig(() => {
+export default defineConfig(({mode}) => {
+  const env = loadEnv(mode, process.cwd(), '');
+  const safeAppPort = /^\d{1,5}$/.test((env.VITE_APP_PORT || env.APP_PORT || '').trim())
+    ? (env.VITE_APP_PORT || env.APP_PORT || '').trim()
+    : '';
+  const safeApiBaseUrl = (env.VITE_API_BASE_URL || '').trim();
+
   return {
+    define: {
+      'import.meta.env.VITE_APP_PORT': JSON.stringify(safeAppPort),
+      'import.meta.env.VITE_API_BASE_URL': JSON.stringify(safeApiBaseUrl),
+    },
     plugins: [
       react(),
       tailwindcss(),

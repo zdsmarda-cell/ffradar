@@ -24,6 +24,7 @@ import {
   isSafeHttpUrl,
   sourceTypeLabel,
 } from '../utils/format';
+import { apiUrl } from '../utils/api';
 import { SourceProvenance } from './SourceProvenance';
 
 /* ==================== CONTACTS VIEW ==================== */
@@ -982,13 +983,13 @@ export function SourcesView({
             </span>
             .{' '}
             {t(
-              'Po vyplnění proměnných MARIADB_HOST, MARIADB_PORT, MARIADB_USER, MARIADB_PASSWORD, MARIADB_DATABASE v souboru .env server automaticky vytvoří tabulky a přepne ukládání do MariaDB.',
-              'Once MARIADB_HOST, MARIADB_PORT, MARIADB_USER, MARIADB_PASSWORD, and MARIADB_DATABASE are configured in .env, the server creates all tables and switches persistence to MariaDB automatically.',
+              'Po vyplnění proměnných DB_HOST, DB_USER, DB_PASSWORD, DB_NAME a PORT v souboru .env server automaticky vytvoří tabulky a přepne ukládání do MariaDB.',
+              'Once DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, and PORT are configured in .env, the server creates all tables and switches persistence to MariaDB automatically.',
             )}
           </p>
         </div>
         <a
-          href="/api/schema.sql"
+          href={apiUrl('/api/schema.sql')}
           className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md whitespace-nowrap shrink-0 transition-colors"
         >
           <Download className="w-3.5 h-3.5" />
@@ -1248,7 +1249,7 @@ export function WeeklyReportsView({
             </div>
 
             <a
-              href={`/api/reports/${encodeURIComponent(rep.id)}/download`}
+              href={apiUrl(`/api/reports/${encodeURIComponent(rep.id)}/download`)}
               className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0 self-start"
             >
               <Download className="w-3.5 h-3.5" />

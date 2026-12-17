@@ -1,5 +1,6 @@
 import { Archive, ExternalLink } from 'lucide-react';
 import { useI18n } from '../i18n/I18nContext';
+import { apiUrl } from '../utils/api';
 import { formatDateCz, isSafeHttpUrl } from '../utils/format';
 
 interface SourceProvenanceProps {
@@ -20,10 +21,19 @@ export function SourceProvenance({
   compact = false,
 }: SourceProvenanceProps) {
   const { lang, t } = useI18n();
-  const safeUrl = isSafeHttpUrl(sourceUrl) ? sourceUrl : null;
+  const isInternalApi = sourceUrl.startsWith('/api/');
+  const safeUrl = isInternalApi
+    ? apiUrl(sourceUrl)
+    : isSafeHttpUrl(sourceUrl)
+      ? sourceUrl
+      : null;
   const label =
     sourceName ||
-    (safeUrl ? new URL(safeUrl).hostname.replace(/^www\./, '') : t('Zdroj', 'Source'));
+    (isInternalApi
+      ? t('API soubor', 'API file')
+      : safeUrl
+        ? new URL(safeUrl).hostname.replace(/^www\./, '')
+        : t('Zdroj', 'Source'));
 
   return (
     <div

@@ -6,6 +6,7 @@ import type {
   DashboardPayload,
 } from '../types/fulfillment';
 import { useI18n } from '../i18n/I18nContext';
+import { apiUrl } from '../utils/api';
 import { formatBytes, formatDateTimeCz, isSafeHttpUrl } from '../utils/format';
 
 interface ArchiveDrawerProps {
@@ -34,7 +35,9 @@ export function ArchiveDrawer({
       setError(null);
       try {
         const res = await fetch(
-          `/api/archives/${encodeURIComponent(id)}/content?lang=${encodeURIComponent(variant)}`,
+          apiUrl(
+            `/api/archives/${encodeURIComponent(id)}/content?lang=${encodeURIComponent(variant)}`,
+          ),
         );
         const data = await res.json();
         if (!res.ok) {
@@ -78,7 +81,7 @@ export function ArchiveDrawer({
     setTranslating(true);
     setError(null);
     try {
-      const res = await fetch(`/api/archives/${encodeURIComponent(archiveId)}/translate`, {
+      const res = await fetch(apiUrl(`/api/archives/${encodeURIComponent(archiveId)}/translate`), {
         method: 'POST',
       });
       const data = await res.json();
@@ -283,7 +286,9 @@ export function ArchiveDrawer({
                 )}
 
                 <a
-                  href={`/api/archives/${encodeURIComponent(snapshot.id)}/download?lang=${encodeURIComponent(activeVariant)}`}
+                  href={apiUrl(
+                    `/api/archives/${encodeURIComponent(snapshot.id)}/download?lang=${encodeURIComponent(activeVariant)}`,
+                  )}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0"
                 >
                   <Download className="w-3.5 h-3.5" />

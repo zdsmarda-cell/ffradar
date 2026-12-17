@@ -32,6 +32,7 @@ import {
 } from './components/ContactsSourcesHistoryViews';
 import { ArchiveDrawer } from './components/ArchiveDrawer';
 import { ProviderDetailDrawer } from './components/ProviderDetailDrawer';
+import { apiUrl } from './utils/api';
 import { formatDateTimeCz } from './utils/format';
 
 type TabId =
@@ -152,7 +153,7 @@ export default function App() {
   const loadDashboard = useCallback(async () => {
     try {
       setError(null);
-      const res = await fetch('/api/dashboard');
+      const res = await fetch(apiUrl('/api/dashboard'));
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || t('Nepodařilo se načíst data.', 'Failed to load dashboard data.'));
       setData(json as DashboardPayload);
@@ -187,7 +188,7 @@ export default function App() {
     else setSyncing(true);
     setError(null);
     try {
-      const res = await fetch('/api/sync', {
+      const res = await fetch(apiUrl('/api/sync'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(opts || {}),
@@ -208,7 +209,7 @@ export default function App() {
     setGeneratingPdf(true);
     setError(null);
     try {
-      const res = await fetch('/api/reports/generate', {
+      const res = await fetch(apiUrl('/api/reports/generate'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ lang }),
@@ -237,7 +238,7 @@ export default function App() {
   }) => {
     setSyncing(true);
     try {
-      const res = await fetch('/api/providers/research', {
+      const res = await fetch(apiUrl('/api/providers/research'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -257,7 +258,7 @@ export default function App() {
     priceEur: number,
     sourceUrl: string,
   ) => {
-    const res = await fetch('/api/prices/update', {
+    const res = await fetch(apiUrl('/api/prices/update'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ providerId, serviceType, priceEur, sourceUrl }),
@@ -274,7 +275,7 @@ export default function App() {
   };
 
   const postAndRefresh = async (endpoint: string, payload: Record<string, unknown>, successMsg: string) => {
-    const res = await fetch(endpoint, {
+    const res = await fetch(apiUrl(endpoint), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -290,7 +291,7 @@ export default function App() {
     else setRunningAllDiscovery(true);
     setError(null);
     try {
-      const res = await fetch('/api/search-queries/run', {
+      const res = await fetch(apiUrl('/api/search-queries/run'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(queryId ? { queryId } : {}),
@@ -313,7 +314,7 @@ export default function App() {
   ) => {
     setError(null);
     try {
-      const res = await fetch(`/api/search-queries/${encodeURIComponent(id)}`, {
+      const res = await fetch(apiUrl(`/api/search-queries/${encodeURIComponent(id)}`), {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(patch),
@@ -330,7 +331,7 @@ export default function App() {
     setDiscoveringLinkedIn(true);
     setError(null);
     try {
-      const res = await fetch('/api/contacts/discover-linkedin', {
+      const res = await fetch(apiUrl('/api/contacts/discover-linkedin'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(providerId ? { providerId } : {}),
@@ -350,7 +351,7 @@ export default function App() {
     setVerifyingClients(true);
     setError(null);
     try {
-      const res = await fetch('/api/clients/verify', {
+      const res = await fetch(apiUrl('/api/clients/verify'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(providerId ? { providerId } : {}),
@@ -370,7 +371,7 @@ export default function App() {
     setDiscoveringClients(true);
     setError(null);
     try {
-      const res = await fetch('/api/clients/discover', {
+      const res = await fetch(apiUrl('/api/clients/discover'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(providerId ? { providerId } : {}),
@@ -389,7 +390,7 @@ export default function App() {
   const handleUpdateClientStatus = async (id: string, status: ClientRelationshipStatus) => {
     setError(null);
     try {
-      const res = await fetch(`/api/clients/${encodeURIComponent(id)}`, {
+      const res = await fetch(apiUrl(`/api/clients/${encodeURIComponent(id)}`), {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -422,7 +423,7 @@ export default function App() {
   const handleDeleteClient = async (id: string) => {
     setError(null);
     try {
-      const res = await fetch(`/api/clients/${encodeURIComponent(id)}`, { method: 'DELETE' });
+      const res = await fetch(apiUrl(`/api/clients/${encodeURIComponent(id)}`), { method: 'DELETE' });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || t('Odebrání klienta selhalo.', 'Failed to remove client.'));
       if (json.dashboard) setData(json.dashboard);
@@ -445,7 +446,7 @@ export default function App() {
     setResearchingShipping(true);
     setError(null);
     try {
-      const res = await fetch('/api/shipping/research', {
+      const res = await fetch(apiUrl('/api/shipping/research'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
