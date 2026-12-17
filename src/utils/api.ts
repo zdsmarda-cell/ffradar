@@ -1,3 +1,5 @@
+import type { AuthTokensPayload, AuthUser } from '../types/fulfillment';
+
 /**
  * Resolves the backend API base URL.
  *
@@ -39,4 +41,259 @@ export function apiUrl(path: string): string {
   }
   const normalized = path.startsWith('/') ? path : `/${path}`;
   return `${getApiBaseUrl()}${normalized}`;
+}
+
+/* ==================== IN-MEMORY JWT AUTH & 24H INACTIVITY MANAGER ==================== */
+
+export type LogoutReason = 'manual' | 'idle_timeout' | 'session_expired' | null;
+
+export interface ClientAuthState {
+  authenticated: boolean;
+  user: AuthUser | null;
+  logoutReason: LogoutReason;
+}
+
+let accessToken: string | null = null;
+let refreshToken: string | null = null;
+let accessExpiresAtMs = 0;
+let inactivityTimeoutMs = 24 * 60 * 60 * 1000;
+let lastActivityMs = Date.now();
+let currentUser: AuthUser | null = null;
+let lastLogoutReason: LogoutReason = null;
+let refreshPromise: Promise<boolean> | null = null;
+let monitorTimer: ReturnType<typeof setInterval> | null = null;
+let activityListenersBound = false;
+
+const authListeners = new Set<(state: ClientAuthState) => void>();
+
+function emitAuthState() {
+  const snapshot: ClientAuthState = {
+    authenticated: Boolean(accessToken && currentUser),
+    user: currentUser,
+    logoutReason: lastLogoutReason,
+  };
+  for (const fn of authListeners) {
+    fn(snapshot);
+  }
+}
+
+export function getAuthState(): ClientAuthState {
+  return {
+    authenticated: Boolean(accessToken && currentUser),
+    user: currentUser,
+    logoutReason: lastLogoutReason,
+  };
+}
+
+export function subscribeAuthState(listener: (state: ClientAuthState) => void): () => void {
+  authListeners.add(listener);
+  return () => {
+    authListeners.delete(listener);
+  };
+}
+
+let lastActivityThrottle = 0;
+function markUserActivity() {
+  const now = Date.now();
+  if (now - lastActivityThrottle >= 10_000) {
+    lastActivityThrottle = now;
+    lastActivityMs = now;
+  }
+}
+
+function bindActivityListeners() {
+  if (activityListenersBound || typeof window === 'undefined') return;
+  activityListenersBound = true;
+  const events: Array<keyof WindowEventMap> = [
+    'mousemove',
+    'mousedown',
+    'keydown',
+    'scroll',
+    'touchstart',
+  ];
+  for (const evt of events) {
+    window.addEventListener(evt, markUserActivity, { passive: true });
+  }
+}
+
+function stopAuthMonitor() {
+  if (monitorTimer) {
+    clearInterval(monitorTimer);
+    monitorTimer = null;
+  }
+}
+
+function startAuthMonitor() {
+  bindActivityListeners();
+  stopAuthMonitor();
+  monitorTimer = setInterval(async () => {
+    if (!accessToken || !refreshToken) return;
+    const now = Date.now();
+    // 24-hour inactivity auto-logout
+    if (now - lastActivityMs >= inactivityTimeoutMs) {
+      await logoutUser('idle_timeout');
+      return;
+    }
+    // Auto-refresh JWT access token 2 minutes before expiry while session is active
+    if (accessExpiresAtMs - now <= 2 * 60 * 1000) {
+      await refreshSessionTokens();
+    }
+  }, 30_000);
+}
+
+export function setAuthSession(payload: AuthTokensPayload) {
+  accessToken = payload.accessToken;
+  refreshToken = payload.refreshToken;
+  currentUser = payload.user;
+  accessExpiresAtMs = Date.now() + Math.max(60, payload.expiresInSeconds) * 1000;
+  inactivityTimeoutMs = Math.max(60, payload.inactivityTimeoutSeconds) * 1000;
+  lastActivityMs = Date.now();
+  lastLogoutReason = null;
+  startAuthMonitor();
+  emitAuthState();
+}
+
+export function clearAuthSession(reason: LogoutReason = 'manual') {
+  accessToken = null;
+  refreshToken = null;
+  currentUser = null;
+  accessExpiresAtMs = 0;
+  lastLogoutReason = reason;
+  stopAuthMonitor();
+  emitAuthState();
+}
+
+export async function loginWithCredentials(
+  username: string,
+  password: string,
+): Promise<AuthTokensPayload> {
+  const res = await fetch(apiUrl('/api/auth/login'), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(json.error || 'Neplatné přihlašovací údaje.');
+  }
+  const payload = json as AuthTokensPayload;
+  setAuthSession(payload);
+  return payload;
+}
+
+export async function logoutUser(reason: LogoutReason = 'manual'): Promise<void> {
+  const tokenToRevoke = refreshToken;
+  clearAuthSession(reason);
+  if (tokenToRevoke) {
+    try {
+      await fetch(apiUrl('/api/auth/logout'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken: tokenToRevoke }),
+      });
+    } catch {
+      // Ignore network errors during logout cleanup
+    }
+  }
+}
+
+export async function refreshSessionTokens(): Promise<boolean> {
+  if (!refreshToken) return false;
+  if (Date.now() - lastActivityMs >= inactivityTimeoutMs) {
+    await logoutUser('idle_timeout');
+    return false;
+  }
+  if (refreshPromise) return refreshPromise;
+
+  const activeRefresh = refreshToken;
+  refreshPromise = (async () => {
+    try {
+      const res = await fetch(apiUrl('/api/auth/refresh'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refreshToken: activeRefresh }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        clearAuthSession(
+          json.code === 'SESSION_IDLE_EXPIRED' ? 'idle_timeout' : 'session_expired',
+        );
+        return false;
+      }
+      setAuthSession(json as AuthTokensPayload);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      refreshPromise = null;
+    }
+  })();
+
+  return refreshPromise;
+}
+
+export async function authFetch(path: string, init: RequestInit = {}): Promise<Response> {
+  if (accessToken && Date.now() - lastActivityMs >= inactivityTimeoutMs) {
+    await logoutUser('idle_timeout');
+    throw new Error('Relace vypršela po 24 hodinách nečinnosti.');
+  }
+
+  // Proactively refresh if access token is within 30s of expiry
+  if (accessToken && refreshToken && accessExpiresAtMs - Date.now() <= 30_000) {
+    await refreshSessionTokens();
+  }
+
+  lastActivityMs = Date.now();
+  const buildHeaders = (): Headers => {
+    const headers = new Headers(init.headers || {});
+    if (accessToken) {
+      headers.set('Authorization', `Bearer ${accessToken}`);
+    }
+    return headers;
+  };
+
+  let res = await fetch(apiUrl(path), { ...init, headers: buildHeaders() });
+  if (res.status === 401 && refreshToken) {
+    const cloned = res.clone();
+    const errJson = await cloned.json().catch(() => ({}));
+    if (errJson.code === 'SESSION_IDLE_EXPIRED') {
+      clearAuthSession('idle_timeout');
+      return res;
+    }
+    const refreshed = await refreshSessionTokens();
+    if (refreshed) {
+      res = await fetch(apiUrl(path), { ...init, headers: buildHeaders() });
+    }
+  } else if (res.status === 401) {
+    clearAuthSession('session_expired');
+  }
+
+  return res;
+}
+
+export async function downloadAuthenticatedFile(
+  path: string,
+  fallbackFileName: string,
+): Promise<void> {
+  const res = await authFetch(path);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || 'Soubor se nepodařilo stáhnout.');
+  }
+  const disposition = res.headers.get('Content-Disposition') || '';
+  const match = disposition.match(/filename="?([^"]+)"?/i);
+  const fileName = match?.[1] || fallbackFileName;
+
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    const link = document.createElement('a');
+    link.href = objectUrl;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1500);
+  }
 }

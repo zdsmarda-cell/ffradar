@@ -302,12 +302,67 @@ export interface WeeklyReportRecord {
   createdAt: string;
 }
 
+export interface DashboardCounts {
+  providers: number;
+  prices: number;
+  shippingRates: number;
+  hiddenFees: number;
+  reviews: number;
+  news: number;
+  contacts: number;
+  financials: number;
+  clients: number;
+  sources: number;
+  searchQueries: number;
+  archives: number;
+  changeHistory: number;
+  weeklyReports: number;
+}
+
+export interface OverviewPayload {
+  storageEngine: 'mariadb' | 'local_json';
+  mariadbConfigured: boolean;
+  lastSyncAt: string | null;
+  nextSyncAt: string | null;
+  nextWeeklyReportAt: string | null;
+  counts: DashboardCounts;
+  providers: Provider[];
+}
+
+export interface ProviderDetailPayload {
+  provider: Provider;
+  prices: ServicePrice[];
+  shippingRates: ShippingRate[];
+  hiddenFees: HiddenFee[];
+  reviews: CustomerReview[];
+  news: NewsItem[];
+  contacts: ContactPerson[];
+  financials: FinancialReport[];
+  clients: ClientReference[];
+  changeHistory: ChangeHistoryEntry[];
+}
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  role: string;
+}
+
+export interface AuthTokensPayload {
+  accessToken: string;
+  refreshToken: string;
+  expiresInSeconds: number;
+  inactivityTimeoutSeconds: number;
+  user: AuthUser;
+}
+
 export interface DashboardPayload {
   storageEngine: 'mariadb' | 'local_json';
   mariadbConfigured: boolean;
   lastSyncAt: string | null;
   nextSyncAt: string | null;
   nextWeeklyReportAt: string | null;
+  counts?: DashboardCounts;
   providers: Provider[];
   prices: ServicePrice[];
   shippingRates: ShippingRate[];

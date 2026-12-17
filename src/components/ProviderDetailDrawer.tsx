@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Check, ExternalLink, Pencil, RefreshCw, X } from 'lucide-react';
-import type { DashboardPayload, ServicePrice } from '../types/fulfillment';
+import type { ProviderDetailPayload, ServicePrice } from '../types/fulfillment';
 import { useI18n } from '../i18n/I18nContext';
+import { authFetch } from '../utils/api';
 import {
   formatDateCz,
   formatEur,
@@ -14,7 +15,6 @@ import { SourceProvenance } from './SourceProvenance';
 
 interface ProviderDetailDrawerProps {
   providerId: string | null;
-  data: DashboardPayload;
   onClose: () => void;
   onOpenArchive: (archiveId: string) => void;
   onSyncProvider: (providerId: string) => Promise<void>;
@@ -29,7 +29,6 @@ interface ProviderDetailDrawerProps {
 
 export function ProviderDetailDrawer({
   providerId,
-  data,
   onClose,
   onOpenArchive,
   onSyncProvider,
@@ -37,20 +36,105 @@ export function ProviderDetailDrawer({
   syncing,
 }: ProviderDetailDrawerProps) {
   const { lang, t } = useI18n();
+  const [detail, setDetail] = useState<ProviderDetailPayload | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [editingPriceId, setEditingPriceId] = useState<string | null>(null);
   const [draftPrice, setDraftPrice] = useState<string>('');
   const [savingPrice, setSavingPrice] = useState(false);
 
-  if (!providerId) return null;
-  const provider = data.providers.find((p) => p.id === providerId);
-  if (!provider) return null;
+  const loadDetail = useCallback(
+    async (id: string) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await authFetch(`/api/providers/${encodeURIComponent(id)}/detail`);
+        const json = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(json.error || t('Nepodařilo se načíst detail operátora.', 'Failed to load operator detail.'));
+        }
+        setDetail(json as ProviderDetailPayload);
+      } catch (err) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : t('Nepodařilo se načíst detail operátora.', 'Failed to load operator detail.'),
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [t],
+  );
 
-  const prices = data.prices.filter((p) => p.providerId === provider.id);
-  const fees = data.hiddenFees.filter((f) => f.providerId === provider.id);
-  const reviews = data.reviews.filter((r) => r.providerId === provider.id);
-  const contacts = data.contacts.filter((c) => c.providerId === provider.id);
-  const financials = data.financials.filter((f) => f.providerId === provider.id);
-  const clients = data.clients.filter((c) => c.providerId === provider.id);
+  useEffect(() => {
+    if (!providerId) {
+      setDetail(null);
+      setError(null);
+      setEditingPriceId(null);
+      return;
+    }
+    loadDetail(providerId);
+  }, [providerId, loadDetail]);
+
+  if (!providerId) return null;
+
+  if (loading && !detail) {
+    return (
+      <div
+        className="fixed inset-0 z-40 flex justify-end bg-slate-950/35"
+        role="dialog"
+        aria-modal="true"
+      >
+        <div className="w-full max-w-3xl bg-white h-full border-l border-slate-200 flex flex-col">
+          <div className="flex items-center justify-between px-6 py-5 border-b border-slate-200">
+            <span className="text-sm font-medium text-slate-600">
+              {t('Načítám detail operátora z databáze...', 'Loading operator detail from database...')}
+            </span>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-2 text-slate-500 hover:text-slate-900 rounded-md hover:bg-slate-100 transition-colors cursor-pointer"
+              aria-label={t('Zavřít detail', 'Close detail')}
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+          <div className="p-6 text-xs text-slate-500 flex items-center gap-2">
+            <RefreshCw className="w-4 h-4 animate-spin text-[#1D4ED8]" />
+            <span>{t('Dotahuji ceníky, poplatky, recenze, finance, klienty a kontakty...', 'Fetching prices, fees, reviews, financials, clients, and contacts...')}</span>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (error && !detail) {
+    return (
+      <div
+        className="fixed inset-0 z-40 flex justify-end bg-slate-950/35"
+        role="dialog"
+        aria-modal="true"
+      >
+        <div className="w-full max-w-3xl bg-white h-full border-l border-slate-200 p-6">
+          <div className="flex items-center justify-between pb-4 border-b border-slate-200">
+            <span className="text-sm font-semibold text-red-700">{error}</span>
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-2 text-slate-500 hover:text-slate-900 rounded-md hover:bg-slate-100 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (!detail) return null;
+
+  const { provider, prices, hiddenFees: fees, reviews, contacts, financials, clients } = detail;
 
   const handleSavePrice = async (p: ServicePrice) => {
     const parsed = Number(draftPrice.replace(',', '.'));
@@ -59,9 +143,15 @@ export function ProviderDetailDrawer({
     try {
       await onUpdatePrice(provider.id, p.serviceType, parsed, p.sourceUrl);
       setEditingPriceId(null);
+      await loadDetail(provider.id);
     } finally {
       setSavingPrice(false);
     }
+  };
+
+  const handleSyncAndReload = async () => {
+    await onSyncProvider(provider.id);
+    await loadDetail(provider.id);
   };
 
   return (
@@ -101,11 +191,11 @@ export function ProviderDetailDrawer({
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => onSyncProvider(provider.id)}
-              disabled={syncing}
+              onClick={handleSyncAndReload}
+              disabled={syncing || loading}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-[#1D4ED8] hover:bg-[#1E40AF] disabled:opacity-50 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+              <RefreshCw className={`w-3.5 h-3.5 ${syncing || loading ? 'animate-spin' : ''}`} />
               <span>{t('Prověřit agentem', 'Sync with agent')}</span>
             </button>
             <button

@@ -8,19 +8,46 @@ import type {
   ClientReference,
   ContactPerson,
   CustomerReview,
+  DashboardCounts,
   DashboardPayload,
   FinancialReport,
   HiddenFee,
   MonitoredSource,
   NewsItem,
+  OverviewPayload,
   Provider,
+  ProviderDetailPayload,
   SearchQuerySource,
   ServicePrice,
   ShippingRate,
   WeeklyReportRecord,
 } from '../../types/fulfillment.ts';
 import { ensureStorageDirs, saveTextArchive } from '../services/archiver.ts';
+import {
+  ensureBootstrapUser,
+  type AuthPersistenceAdapter,
+  type StoredSessionRecord,
+  type StoredUserRecord,
+} from '../services/auth.ts';
 import { detectLanguageCode } from '../services/translator.ts';
+import {
+  mapArchiveRow,
+  mapClientRow,
+  mapContactRow,
+  mapFinancialRow,
+  mapHiddenFeeRow,
+  mapHistoryRow,
+  mapNewsRow,
+  mapPriceRow,
+  mapProviderRow,
+  mapReportRow,
+  mapReviewRow,
+  mapSearchQueryRow,
+  mapSessionRow,
+  mapShippingRateRow,
+  mapSourceRow,
+  mapUserRow,
+} from './rowMappers.ts';
 import { buildSeedData } from './seedData.ts';
 import { MARIADB_SCHEMA_SQL } from './schemaSql.ts';
 import { SEED_ARCHIVE_EN_TEXTS, SEED_NEWS_TRANSLATIONS } from './seedTranslations.ts';
@@ -41,6 +68,8 @@ interface PersistedState {
   archives: ArchivedSnapshot[];
   changeHistory: ChangeHistoryEntry[];
   weeklyReports: WeeklyReportRecord[];
+  users?: StoredUserRecord[];
+  sessions?: StoredSessionRecord[];
 }
 
 const LOCAL_DB_PATH = path.resolve(process.cwd(), '.data/store.json');
@@ -132,7 +161,15 @@ function buildSeedEnFallback(title: string, sourceUrl: string, csText: string, o
   ].join('\n');
 }
 
-class FulfillmentStore {
+interface CacheEntry<T = unknown> {
+  value: T;
+  expiresAt: number;
+}
+
+const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes max TTL (cleared immediately on DB update)
+const FINGERPRINT_THROTTLE_MS = 2000; // Check DB freshness at most once every 2s
+
+class FulfillmentStore implements AuthPersistenceAdapter {
   private pool: mysql.Pool | null = null;
   private engine: 'mariadb' | 'local_json' = 'local_json';
   private mariadbConfigured = false;
@@ -140,6 +177,10 @@ class FulfillmentStore {
   private initPromise: Promise<void> | null = null;
   private nextSyncAt: string | null = null;
   private nextWeeklyReportAt: string | null = null;
+  private queryCache = new Map<string, CacheEntry>();
+  private lastDbFingerprint: string | null = null;
+  private lastFingerprintCheckAt = 0;
+  private dbStateLoadedFingerprint: string | null = null;
   private state: PersistedState = {
     lastSyncAt: null,
     providers: [],
@@ -156,6 +197,8 @@ class FulfillmentStore {
     archives: [],
     changeHistory: [],
     weeklyReports: [],
+    users: [],
+    sessions: [],
   };
 
   setScheduleMetadata(nextSyncAt: string | null, nextWeeklyReportAt: string | null) {
@@ -208,10 +251,14 @@ class FulfillmentStore {
         if (existingCount === 0) {
           await this.seedInitialData();
           await this.syncStateToMariaDb();
-        } else {
-          await this.loadStateFromMariaDb();
+          await this.bumpDbDataVersion();
         }
+        // Keep MariaDB as single source of truth; do not preload all tables into RAM on boot
+        this.clearInMemoryState();
         this.initialized = true;
+        await ensureBootstrapUser(this);
+        await this.ensureCacheFresh(true);
+        console.log('[FulfillRadar] Connected to MariaDB (DB-first mode with automatic cache invalidation).');
         return;
       } catch (err) {
         console.warn(
@@ -238,6 +285,141 @@ class FulfillmentStore {
       }
     }
     this.initialized = true;
+    await ensureBootstrapUser(this);
+  }
+
+  private clearInMemoryState(): void {
+    this.state = {
+      lastSyncAt: null,
+      providers: [],
+      prices: [],
+      shippingRates: [],
+      hiddenFees: [],
+      reviews: [],
+      news: [],
+      contacts: [],
+      financials: [],
+      clients: [],
+      sources: [],
+      searchQueries: [],
+      archives: [],
+      changeHistory: [],
+      weeklyReports: [],
+      users: [],
+      sessions: [],
+    };
+    this.dbStateLoadedFingerprint = null;
+  }
+
+  private async computeMariaDbFingerprint(): Promise<string> {
+    if (!this.pool) return 'local';
+    const [rows] = await this.pool.query(`
+      SELECT CONCAT_WS('|',
+        COALESCE((SELECT meta_value FROM app_meta WHERE meta_key = 'data_version'), '0'),
+        (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(updated_at), '')) FROM providers),
+        (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(updated_at), '')) FROM service_prices),
+        (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(updated_at), '')) FROM shipping_rates),
+        (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(updated_at), '')) FROM hidden_fees),
+        (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(updated_at), '')) FROM reviews),
+        (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(updated_at), '')) FROM news_items),
+        (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(updated_at), '')) FROM contacts),
+        (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(updated_at), '')) FROM financials),
+        (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(updated_at), '')) FROM clients),
+        (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(last_checked_at), '')) FROM monitored_sources),
+        (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(last_run_at), '')) FROM search_queries),
+        (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(fetched_at), '')) FROM archives),
+        (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(changed_at), '')) FROM change_history),
+        (SELECT CONCAT(COUNT(*), ':', COALESCE(MAX(created_at), '')) FROM weekly_reports)
+      ) AS fp
+    `);
+    const row = (rows as Array<{ fp?: string }>)[0];
+    return String(row?.fp || '0');
+  }
+
+  private async bumpDbDataVersion(): Promise<void> {
+    if (!this.pool) return;
+    const ver = `${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
+    await this.pool.execute(
+      `INSERT INTO app_meta (meta_key, meta_value, updated_at)
+       VALUES ('data_version', ?, ?)
+       ON DUPLICATE KEY UPDATE meta_value = VALUES(meta_value), updated_at = VALUES(updated_at)`,
+      [ver, toMysqlDatetime(new Date().toISOString())],
+    );
+  }
+
+  async invalidateCache(bumpVersion = true): Promise<void> {
+    this.queryCache.clear();
+    this.lastFingerprintCheckAt = 0;
+    this.dbStateLoadedFingerprint = null;
+    if (bumpVersion && this.pool) {
+      await this.bumpDbDataVersion().catch((err) => {
+        console.warn('[Cache] Failed to bump data_version in MariaDB:', err);
+      });
+    }
+    if (this.pool) {
+      this.lastDbFingerprint = null;
+    }
+  }
+
+  private async ensureCacheFresh(force = false): Promise<void> {
+    if (this.engine === 'mariadb' && this.pool) {
+      const now = Date.now();
+      if (!force && this.lastDbFingerprint && now - this.lastFingerprintCheckAt < FINGERPRINT_THROTTLE_MS) {
+        return;
+      }
+      this.lastFingerprintCheckAt = now;
+      const fp = await this.computeMariaDbFingerprint();
+      if (this.lastDbFingerprint !== null && fp !== this.lastDbFingerprint) {
+        // External or internal DB change detected — purge cache and reload fresh data from MariaDB
+        this.queryCache.clear();
+        this.dbStateLoadedFingerprint = null;
+      }
+      this.lastDbFingerprint = fp;
+      return;
+    }
+
+    // Local JSON fallback: check file mtime for external changes
+    const now = Date.now();
+    if (!force && this.lastDbFingerprint && now - this.lastFingerprintCheckAt < FINGERPRINT_THROTTLE_MS) {
+      return;
+    }
+    this.lastFingerprintCheckAt = now;
+    try {
+      const st = await fs.stat(LOCAL_DB_PATH);
+      const fp = `${st.mtimeMs}:${st.size}`;
+      if (this.lastDbFingerprint !== null && fp !== this.lastDbFingerprint) {
+        this.queryCache.clear();
+        await this.loadLocalState();
+      }
+      this.lastDbFingerprint = fp;
+    } catch {
+      // Ignore if file doesn't exist yet
+    }
+  }
+
+  private async cachedQuery<T>(key: string, loader: () => Promise<T>): Promise<T> {
+    await this.init();
+    await this.ensureCacheFresh();
+    const hit = this.queryCache.get(key);
+    if (hit && hit.expiresAt > Date.now()) {
+      return hit.value as T;
+    }
+    const fresh = await loader();
+    this.queryCache.set(key, {
+      value: fresh,
+      expiresAt: Date.now() + CACHE_TTL_MS,
+    });
+    return fresh;
+  }
+
+  private async ensureDbStateSyncedForMutation(): Promise<void> {
+    await this.init();
+    if (this.engine !== 'mariadb' || !this.pool) return;
+    await this.ensureCacheFresh(true);
+    if (this.dbStateLoadedFingerprint !== this.lastDbFingerprint) {
+      await this.loadStateFromMariaDb();
+      this.dbStateLoadedFingerprint = this.lastDbFingerprint;
+    }
   }
 
   private async hydrateMissingSeedRecords(): Promise<boolean> {
@@ -923,35 +1105,564 @@ class FulfillmentStore {
     if (this.engine === 'local_json') {
       await this.saveLocalState();
     }
+    await this.invalidateCache(true);
+  }
+
+  private async getLastSyncAtFromDb(): Promise<string | null> {
+    if (this.pool) {
+      const [rows] = await this.pool.query(
+        'SELECT MAX(last_checked_at) AS last_sync FROM monitored_sources',
+      );
+      const val = (rows as Array<{ last_sync?: unknown }>)[0]?.last_sync;
+      return val ? new Date(String(val).replace(' ', 'T') + 'Z').toISOString() : null;
+    }
+    return this.state.lastSyncAt;
+  }
+
+  async getOverview(): Promise<OverviewPayload> {
+    return this.cachedQuery('overview', async () => {
+      if (this.pool) {
+        const [
+          [provRows],
+          [countRows],
+          lastSyncAt,
+        ] = await Promise.all([
+          this.pool.query('SELECT * FROM providers ORDER BY name ASC'),
+          this.pool.query(`
+            SELECT
+              (SELECT COUNT(*) FROM providers) AS providers,
+              (SELECT COUNT(*) FROM service_prices) AS prices,
+              (SELECT COUNT(*) FROM shipping_rates) AS shippingRates,
+              (SELECT COUNT(*) FROM hidden_fees) AS hiddenFees,
+              (SELECT COUNT(*) FROM reviews) AS reviews,
+              (SELECT COUNT(*) FROM news_items) AS news,
+              (SELECT COUNT(*) FROM contacts) AS contacts,
+              (SELECT COUNT(*) FROM financials) AS financials,
+              (SELECT COUNT(*) FROM clients) AS clients,
+              (SELECT COUNT(*) FROM monitored_sources) AS sources,
+              (SELECT COUNT(*) FROM search_queries) AS searchQueries,
+              (SELECT COUNT(*) FROM archives) AS archives,
+              (SELECT COUNT(*) FROM change_history) AS changeHistory,
+              (SELECT COUNT(*) FROM weekly_reports) AS weeklyReports
+          `),
+          this.getLastSyncAtFromDb(),
+        ]);
+        const c = (countRows as Array<Record<string, unknown>>)[0] || {};
+        const counts: DashboardCounts = {
+          providers: Number(c.providers || 0),
+          prices: Number(c.prices || 0),
+          shippingRates: Number(c.shippingRates || 0),
+          hiddenFees: Number(c.hiddenFees || 0),
+          reviews: Number(c.reviews || 0),
+          news: Number(c.news || 0),
+          contacts: Number(c.contacts || 0),
+          financials: Number(c.financials || 0),
+          clients: Number(c.clients || 0),
+          sources: Number(c.sources || 0),
+          searchQueries: Number(c.searchQueries || 0),
+          archives: Number(c.archives || 0),
+          changeHistory: Number(c.changeHistory || 0),
+          weeklyReports: Number(c.weeklyReports || 0),
+        };
+        return {
+          storageEngine: this.engine,
+          mariadbConfigured: this.mariadbConfigured,
+          lastSyncAt,
+          nextSyncAt: this.nextSyncAt,
+          nextWeeklyReportAt: this.nextWeeklyReportAt,
+          counts,
+          providers: (provRows as Array<Record<string, unknown>>).map(mapProviderRow),
+        };
+      }
+
+      const counts: DashboardCounts = {
+        providers: this.state.providers.length,
+        prices: this.state.prices.length,
+        shippingRates: this.state.shippingRates.length,
+        hiddenFees: this.state.hiddenFees.length,
+        reviews: this.state.reviews.length,
+        news: this.state.news.length,
+        contacts: this.state.contacts.length,
+        financials: this.state.financials.length,
+        clients: this.state.clients.length,
+        sources: this.state.sources.length,
+        searchQueries: this.state.searchQueries.length,
+        archives: this.state.archives.length,
+        changeHistory: this.state.changeHistory.length,
+        weeklyReports: this.state.weeklyReports.length,
+      };
+      return {
+        storageEngine: this.engine,
+        mariadbConfigured: this.mariadbConfigured,
+        lastSyncAt: this.state.lastSyncAt,
+        nextSyncAt: this.nextSyncAt,
+        nextWeeklyReportAt: this.nextWeeklyReportAt,
+        counts,
+        providers: this.state.providers,
+      };
+    });
+  }
+
+  async getComparisonData(): Promise<{
+    providers: Provider[];
+    prices: ServicePrice[];
+    hiddenFees: HiddenFee[];
+    reviews: CustomerReview[];
+  }> {
+    return this.cachedQuery('tab:comparison', async () => {
+      if (this.pool) {
+        const [[providers], [prices], [hiddenFees], [reviews]] = await Promise.all([
+          this.pool.query('SELECT * FROM providers ORDER BY name ASC'),
+          this.pool.query('SELECT * FROM service_prices'),
+          this.pool.query('SELECT * FROM hidden_fees'),
+          this.pool.query('SELECT * FROM reviews'),
+        ]);
+        return {
+          providers: (providers as Array<Record<string, unknown>>).map(mapProviderRow),
+          prices: (prices as Array<Record<string, unknown>>).map(mapPriceRow),
+          hiddenFees: (hiddenFees as Array<Record<string, unknown>>).map(mapHiddenFeeRow),
+          reviews: (reviews as Array<Record<string, unknown>>).map(mapReviewRow),
+        };
+      }
+      return {
+        providers: this.state.providers,
+        prices: this.state.prices,
+        hiddenFees: this.state.hiddenFees,
+        reviews: this.state.reviews,
+      };
+    });
+  }
+
+  async getShippingData(filters?: {
+    country?: string;
+    carrier?: string;
+    deliveryType?: string;
+  }): Promise<{ shippingRates: ShippingRate[] }> {
+    const country = filters?.country?.trim().toUpperCase() || '';
+    const carrier = filters?.carrier?.trim() || '';
+    const deliveryType = filters?.deliveryType?.trim() || '';
+    const key = `tab:shipping:${country}:${carrier}:${deliveryType}`;
+    return this.cachedQuery(key, async () => {
+      if (this.pool) {
+        const clauses: string[] = [];
+        const params: unknown[] = [];
+        if (country && country !== 'ALL') {
+          clauses.push('destination_country = ?');
+          params.push(country);
+        }
+        if (carrier && carrier !== 'ALL') {
+          clauses.push('carrier = ?');
+          params.push(carrier);
+        }
+        if (deliveryType === 'home' || deliveryType === 'pudo') {
+          clauses.push('delivery_type = ?');
+          params.push(deliveryType);
+        }
+        const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+        const [rows] = await this.pool.query(
+          `SELECT * FROM shipping_rates ${where} ORDER BY destination_country ASC, price_up_to_2kg_eur ASC`,
+          params,
+        );
+        return {
+          shippingRates: (rows as Array<Record<string, unknown>>).map(mapShippingRateRow),
+        };
+      }
+      const list = this.state.shippingRates.filter((r) => {
+        if (country && country !== 'ALL' && r.destinationCountry.toUpperCase() !== country) return false;
+        if (carrier && carrier !== 'ALL' && r.carrier !== carrier) return false;
+        if ((deliveryType === 'home' || deliveryType === 'pudo') && r.deliveryType !== deliveryType) return false;
+        return true;
+      });
+      return { shippingRates: list };
+    });
+  }
+
+  async getFeesReviewsData(providerId?: string): Promise<{
+    hiddenFees: HiddenFee[];
+    reviews: CustomerReview[];
+  }> {
+    const pid = providerId?.trim() || '';
+    return this.cachedQuery(`tab:fees-reviews:${pid}`, async () => {
+      if (this.pool) {
+        if (pid) {
+          const [[fees], [reviews]] = await Promise.all([
+            this.pool.query('SELECT * FROM hidden_fees WHERE provider_id = ?', [pid]),
+            this.pool.query('SELECT * FROM reviews WHERE provider_id = ?', [pid]),
+          ]);
+          return {
+            hiddenFees: (fees as Array<Record<string, unknown>>).map(mapHiddenFeeRow),
+            reviews: (reviews as Array<Record<string, unknown>>).map(mapReviewRow),
+          };
+        }
+        const [[fees], [reviews]] = await Promise.all([
+          this.pool.query('SELECT * FROM hidden_fees'),
+          this.pool.query('SELECT * FROM reviews'),
+        ]);
+        return {
+          hiddenFees: (fees as Array<Record<string, unknown>>).map(mapHiddenFeeRow),
+          reviews: (reviews as Array<Record<string, unknown>>).map(mapReviewRow),
+        };
+      }
+      return {
+        hiddenFees: pid ? this.state.hiddenFees.filter((f) => f.providerId === pid) : this.state.hiddenFees,
+        reviews: pid ? this.state.reviews.filter((r) => r.providerId === pid) : this.state.reviews,
+      };
+    });
+  }
+
+  async getNewsData(filters?: {
+    category?: string;
+    providerId?: string;
+    q?: string;
+    limit?: number;
+  }): Promise<{ news: NewsItem[]; archives: ArchivedSnapshot[] }> {
+    const category = filters?.category?.trim() || '';
+    const providerId = filters?.providerId?.trim() || '';
+    const q = filters?.q?.trim().toLowerCase() || '';
+    const limit = Math.min(200, Math.max(10, Number(filters?.limit || 100)));
+    const key = `tab:news:${category}:${providerId}:${q}:${limit}`;
+    return this.cachedQuery(key, async () => {
+      if (this.pool) {
+        const clauses: string[] = [];
+        const params: unknown[] = [];
+        if (category && category !== 'all') {
+          clauses.push('category = ?');
+          params.push(category);
+        }
+        if (providerId && providerId !== 'all') {
+          clauses.push('provider_id = ?');
+          params.push(providerId);
+        }
+        if (q) {
+          clauses.push(
+            '(LOWER(title) LIKE ? OR LOWER(COALESCE(title_en, "")) LIKE ? OR LOWER(summary) LIKE ? OR LOWER(provider_name) LIKE ?)',
+          );
+          const like = `%${q}%`;
+          params.push(like, like, like, like);
+        }
+        const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+        params.push(limit);
+        const [newsRows] = await this.pool.query(
+          `SELECT * FROM news_items ${where} ORDER BY published_date DESC LIMIT ?`,
+          params,
+        );
+        const news = (newsRows as Array<Record<string, unknown>>).map(mapNewsRow);
+        const archIds = Array.from(
+          new Set(news.map((n) => n.archiveId).filter((x): x is string => Boolean(x))),
+        );
+        let archives: ArchivedSnapshot[] = [];
+        if (archIds.length > 0) {
+          const placeholders = archIds.map(() => '?').join(',');
+          const [archRows] = await this.pool.query(
+            `SELECT * FROM archives WHERE id IN (${placeholders})`,
+            archIds,
+          );
+          archives = (archRows as Array<Record<string, unknown>>).map(mapArchiveRow);
+        }
+        return { news, archives };
+      }
+
+      const news = [...this.state.news]
+        .sort((a, b) => b.publishedDate.localeCompare(a.publishedDate))
+        .filter((n) => {
+          if (category && category !== 'all' && n.category !== category) return false;
+          if (providerId && providerId !== 'all' && n.providerId !== providerId) return false;
+          if (q) {
+            const hay = `${n.title} ${n.titleEn || ''} ${n.summary} ${n.summaryEn || ''} ${n.providerName}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        })
+        .slice(0, limit);
+      const archSet = new Set(news.map((n) => n.archiveId).filter(Boolean));
+      const archives = this.state.archives.filter((a) => archSet.has(a.id));
+      return { news, archives };
+    });
+  }
+
+  async getFinanceClientsData(providerId?: string): Promise<{
+    financials: FinancialReport[];
+    clients: ClientReference[];
+  }> {
+    const pid = providerId?.trim() || '';
+    return this.cachedQuery(`tab:finance-clients:${pid}`, async () => {
+      if (this.pool) {
+        if (pid) {
+          const [[financials], [clients]] = await Promise.all([
+            this.pool.query(
+              'SELECT * FROM financials WHERE provider_id = ? ORDER BY fiscal_year DESC',
+              [pid],
+            ),
+            this.pool.query(
+              'SELECT * FROM clients WHERE provider_id = ? ORDER BY annual_parcels DESC',
+              [pid],
+            ),
+          ]);
+          return {
+            financials: (financials as Array<Record<string, unknown>>).map(mapFinancialRow),
+            clients: (clients as Array<Record<string, unknown>>).map(mapClientRow),
+          };
+        }
+        const [[financials], [clients]] = await Promise.all([
+          this.pool.query('SELECT * FROM financials ORDER BY fiscal_year DESC'),
+          this.pool.query('SELECT * FROM clients ORDER BY annual_parcels DESC'),
+        ]);
+        return {
+          financials: (financials as Array<Record<string, unknown>>).map(mapFinancialRow),
+          clients: (clients as Array<Record<string, unknown>>).map(mapClientRow),
+        };
+      }
+      return {
+        financials: [...this.state.financials]
+          .filter((f) => !pid || f.providerId === pid)
+          .sort((a, b) => b.fiscalYear - a.fiscalYear),
+        clients: this.state.clients.filter((c) => !pid || c.providerId === pid),
+      };
+    });
+  }
+
+  async getContactsData(providerId?: string): Promise<{ contacts: ContactPerson[] }> {
+    const pid = providerId?.trim() || '';
+    return this.cachedQuery(`tab:contacts:${pid}`, async () => {
+      if (this.pool) {
+        const [rows] = pid
+          ? await this.pool.query(
+              'SELECT * FROM contacts WHERE provider_id = ? ORDER BY full_name ASC',
+              [pid],
+            )
+          : await this.pool.query('SELECT * FROM contacts ORDER BY full_name ASC');
+        return {
+          contacts: (rows as Array<Record<string, unknown>>).map(mapContactRow),
+        };
+      }
+      return {
+        contacts: this.state.contacts.filter((c) => !pid || c.providerId === pid),
+      };
+    });
+  }
+
+  async getSourcesData(): Promise<{
+    sources: MonitoredSource[];
+    searchQueries: SearchQuerySource[];
+    archives: ArchivedSnapshot[];
+  }> {
+    return this.cachedQuery('tab:sources', async () => {
+      if (this.pool) {
+        const [[sources], [searchQueries], [archives]] = await Promise.all([
+          this.pool.query('SELECT * FROM monitored_sources ORDER BY name ASC'),
+          this.pool.query('SELECT * FROM search_queries ORDER BY id ASC'),
+          this.pool.query('SELECT * FROM archives ORDER BY fetched_at DESC LIMIT 200'),
+        ]);
+        return {
+          sources: (sources as Array<Record<string, unknown>>).map(mapSourceRow),
+          searchQueries: (searchQueries as Array<Record<string, unknown>>).map(mapSearchQueryRow),
+          archives: (archives as Array<Record<string, unknown>>).map(mapArchiveRow),
+        };
+      }
+      return {
+        sources: this.state.sources,
+        searchQueries: this.state.searchQueries,
+        archives: [...this.state.archives]
+          .sort((a, b) => b.fetchedAt.localeCompare(a.fetchedAt))
+          .slice(0, 200),
+      };
+    });
+  }
+
+  async getHistoryData(filters?: {
+    entityType?: string;
+    providerId?: string;
+    q?: string;
+    limit?: number;
+  }): Promise<{ changeHistory: ChangeHistoryEntry[] }> {
+    const entityType = filters?.entityType?.trim() || '';
+    const providerId = filters?.providerId?.trim() || '';
+    const q = filters?.q?.trim().toLowerCase() || '';
+    const limit = Math.min(300, Math.max(20, Number(filters?.limit || 150)));
+    const key = `tab:history:${entityType}:${providerId}:${q}:${limit}`;
+    return this.cachedQuery(key, async () => {
+      if (this.pool) {
+        const clauses: string[] = [];
+        const params: unknown[] = [];
+        if (entityType && entityType !== 'all') {
+          clauses.push('entity_type = ?');
+          params.push(entityType);
+        }
+        if (providerId && providerId !== 'all') {
+          clauses.push('provider_id = ?');
+          params.push(providerId);
+        }
+        if (q) {
+          clauses.push(
+            '(LOWER(summary) LIKE ? OR LOWER(provider_name) LIKE ? OR LOWER(field_name) LIKE ? OR LOWER(new_value) LIKE ?)',
+          );
+          const like = `%${q}%`;
+          params.push(like, like, like, like);
+        }
+        const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+        params.push(limit);
+        const [rows] = await this.pool.query(
+          `SELECT * FROM change_history ${where} ORDER BY changed_at DESC LIMIT ?`,
+          params,
+        );
+        return {
+          changeHistory: (rows as Array<Record<string, unknown>>).map(mapHistoryRow),
+        };
+      }
+      const list = [...this.state.changeHistory]
+        .sort((a, b) => b.changedAt.localeCompare(a.changedAt))
+        .filter((h) => {
+          if (entityType && entityType !== 'all' && h.entityType !== entityType) return false;
+          if (providerId && providerId !== 'all' && h.providerId !== providerId) return false;
+          if (q) {
+            const hay = `${h.summary} ${h.providerName} ${h.fieldName} ${h.oldValue} ${h.newValue}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        })
+        .slice(0, limit);
+      return { changeHistory: list };
+    });
+  }
+
+  async getReportsData(): Promise<{ weeklyReports: WeeklyReportRecord[] }> {
+    return this.cachedQuery('tab:reports', async () => {
+      if (this.pool) {
+        const [rows] = await this.pool.query(
+          'SELECT * FROM weekly_reports ORDER BY created_at DESC LIMIT 100',
+        );
+        return {
+          weeklyReports: (rows as Array<Record<string, unknown>>).map(mapReportRow),
+        };
+      }
+      return {
+        weeklyReports: [...this.state.weeklyReports]
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+          .slice(0, 100),
+      };
+    });
+  }
+
+  async getProviderDetail(providerId: string): Promise<ProviderDetailPayload | null> {
+    return this.cachedQuery(`detail:provider:${providerId}`, async () => {
+      if (this.pool) {
+        const [provRows] = await this.pool.query('SELECT * FROM providers WHERE id = ? LIMIT 1', [
+          providerId,
+        ]);
+        const rawProv = (provRows as Array<Record<string, unknown>>)[0];
+        if (!rawProv) return null;
+
+        const [
+          [prices],
+          [shippingRates],
+          [hiddenFees],
+          [reviews],
+          [news],
+          [contacts],
+          [financials],
+          [clients],
+          [history],
+        ] = await Promise.all([
+          this.pool.query('SELECT * FROM service_prices WHERE provider_id = ?', [providerId]),
+          this.pool.query(
+            'SELECT * FROM shipping_rates WHERE provider_id = ? ORDER BY destination_country ASC, price_up_to_2kg_eur ASC',
+            [providerId],
+          ),
+          this.pool.query('SELECT * FROM hidden_fees WHERE provider_id = ?', [providerId]),
+          this.pool.query('SELECT * FROM reviews WHERE provider_id = ?', [providerId]),
+          this.pool.query(
+            'SELECT * FROM news_items WHERE provider_id = ? ORDER BY published_date DESC LIMIT 20',
+            [providerId],
+          ),
+          this.pool.query(
+            'SELECT * FROM contacts WHERE provider_id = ? ORDER BY full_name ASC',
+            [providerId],
+          ),
+          this.pool.query(
+            'SELECT * FROM financials WHERE provider_id = ? ORDER BY fiscal_year DESC',
+            [providerId],
+          ),
+          this.pool.query(
+            'SELECT * FROM clients WHERE provider_id = ? ORDER BY annual_parcels DESC',
+            [providerId],
+          ),
+          this.pool.query(
+            'SELECT * FROM change_history WHERE provider_id = ? ORDER BY changed_at DESC LIMIT 30',
+            [providerId],
+          ),
+        ]);
+
+        return {
+          provider: mapProviderRow(rawProv),
+          prices: (prices as Array<Record<string, unknown>>).map(mapPriceRow),
+          shippingRates: (shippingRates as Array<Record<string, unknown>>).map(mapShippingRateRow),
+          hiddenFees: (hiddenFees as Array<Record<string, unknown>>).map(mapHiddenFeeRow),
+          reviews: (reviews as Array<Record<string, unknown>>).map(mapReviewRow),
+          news: (news as Array<Record<string, unknown>>).map(mapNewsRow),
+          contacts: (contacts as Array<Record<string, unknown>>).map(mapContactRow),
+          financials: (financials as Array<Record<string, unknown>>).map(mapFinancialRow),
+          clients: (clients as Array<Record<string, unknown>>).map(mapClientRow),
+          changeHistory: (history as Array<Record<string, unknown>>).map(mapHistoryRow),
+        };
+      }
+
+      const provider = this.state.providers.find((p) => p.id === providerId);
+      if (!provider) return null;
+      return {
+        provider,
+        prices: this.state.prices.filter((p) => p.providerId === providerId),
+        shippingRates: this.state.shippingRates.filter((r) => r.providerId === providerId),
+        hiddenFees: this.state.hiddenFees.filter((f) => f.providerId === providerId),
+        reviews: this.state.reviews.filter((r) => r.providerId === providerId),
+        news: this.state.news
+          .filter((n) => n.providerId === providerId)
+          .sort((a, b) => b.publishedDate.localeCompare(a.publishedDate))
+          .slice(0, 20),
+        contacts: this.state.contacts.filter((c) => c.providerId === providerId),
+        financials: this.state.financials
+          .filter((f) => f.providerId === providerId)
+          .sort((a, b) => b.fiscalYear - a.fiscalYear),
+        clients: this.state.clients.filter((c) => c.providerId === providerId),
+        changeHistory: this.state.changeHistory
+          .filter((h) => h.providerId === providerId)
+          .sort((a, b) => b.changedAt.localeCompare(a.changedAt))
+          .slice(0, 30),
+      };
+    });
   }
 
   async getDashboard(): Promise<DashboardPayload> {
-    await this.init();
-    return {
-      storageEngine: this.engine,
-      mariadbConfigured: this.mariadbConfigured,
-      lastSyncAt: this.state.lastSyncAt,
-      nextSyncAt: this.nextSyncAt,
-      nextWeeklyReportAt: this.nextWeeklyReportAt,
-      providers: this.state.providers,
-      prices: this.state.prices,
-      shippingRates: this.state.shippingRates,
-      hiddenFees: this.state.hiddenFees,
-      reviews: this.state.reviews,
-      news: [...this.state.news].sort((a, b) => b.publishedDate.localeCompare(a.publishedDate)),
-      contacts: this.state.contacts,
-      financials: [...this.state.financials].sort((a, b) => b.fiscalYear - a.fiscalYear),
-      clients: this.state.clients,
-      sources: this.state.sources,
-      searchQueries: this.state.searchQueries,
-      archives: [...this.state.archives].sort((a, b) => b.fetchedAt.localeCompare(a.fetchedAt)),
-      changeHistory: [...this.state.changeHistory].sort((a, b) => b.changedAt.localeCompare(a.changedAt)),
-      weeklyReports: [...this.state.weeklyReports].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
-    };
+    return this.cachedQuery('full_dashboard', async () => {
+      if (this.engine === 'mariadb' && this.pool) {
+        await this.loadStateFromMariaDb();
+        this.dbStateLoadedFingerprint = this.lastDbFingerprint;
+      }
+      return {
+        storageEngine: this.engine,
+        mariadbConfigured: this.mariadbConfigured,
+        lastSyncAt: this.state.lastSyncAt,
+        nextSyncAt: this.nextSyncAt,
+        nextWeeklyReportAt: this.nextWeeklyReportAt,
+        providers: this.state.providers,
+        prices: this.state.prices,
+        shippingRates: this.state.shippingRates,
+        hiddenFees: this.state.hiddenFees,
+        reviews: this.state.reviews,
+        news: [...this.state.news].sort((a, b) => b.publishedDate.localeCompare(a.publishedDate)),
+        contacts: this.state.contacts,
+        financials: [...this.state.financials].sort((a, b) => b.fiscalYear - a.fiscalYear),
+        clients: this.state.clients,
+        sources: this.state.sources,
+        searchQueries: this.state.searchQueries,
+        archives: [...this.state.archives].sort((a, b) => b.fetchedAt.localeCompare(a.fetchedAt)),
+        changeHistory: [...this.state.changeHistory].sort((a, b) => b.changedAt.localeCompare(a.changedAt)),
+        weeklyReports: [...this.state.weeklyReports].sort((a, b) => b.createdAt.localeCompare(a.createdAt)),
+      };
+    });
   }
 
   async addArchive(snapshot: ArchivedSnapshot): Promise<void> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     const idx = this.state.archives.findIndex((a) => a.id === snapshot.id);
     if (idx >= 0) this.state.archives[idx] = snapshot;
     else this.state.archives.unshift(snapshot);
@@ -960,12 +1671,18 @@ class FulfillmentStore {
   }
 
   async getArchiveById(id: string): Promise<ArchivedSnapshot | undefined> {
-    await this.init();
-    return this.state.archives.find((a) => a.id === id);
+    return this.cachedQuery(`archive:${id}`, async () => {
+      if (this.pool) {
+        const [rows] = await this.pool.query('SELECT * FROM archives WHERE id = ? LIMIT 1', [id]);
+        const row = (rows as Array<Record<string, unknown>>)[0];
+        return row ? mapArchiveRow(row) : undefined;
+      }
+      return this.state.archives.find((a) => a.id === id);
+    });
   }
 
   async recordChange(entry: Omit<ChangeHistoryEntry, 'id' | 'changedAt'>): Promise<ChangeHistoryEntry> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     const full: ChangeHistoryEntry = {
       ...entry,
       id: `chg_${crypto.randomUUID().replace(/-/g, '').slice(0, 10)}`,
@@ -981,7 +1698,7 @@ class FulfillmentStore {
   }
 
   async addNewsItem(item: NewsItem): Promise<NewsItem> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     const exists = this.state.news.find(
       (n) => n.title.toLowerCase() === item.title.toLowerCase() || n.sourceUrl === item.sourceUrl,
     );
@@ -1019,7 +1736,7 @@ class FulfillmentStore {
   }
 
   async addHiddenFee(fee: HiddenFee, providerName: string): Promise<HiddenFee> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     const existing = this.state.hiddenFees.find(
       (f) => f.providerId === fee.providerId && f.feeName.toLowerCase() === fee.feeName.toLowerCase(),
     );
@@ -1077,7 +1794,7 @@ class FulfillmentStore {
     sourceName: string,
     archiveId: string | null,
   ): Promise<ServicePrice | null> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     const existing = this.state.prices.find(
       (p) => p.providerId === providerId && p.serviceType === serviceType,
     );
@@ -1112,7 +1829,7 @@ class FulfillmentStore {
   }
 
   async addOrUpdateShippingRate(rate: ShippingRate): Promise<ShippingRate> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     const providerName =
       this.state.providers.find((p) => p.id === rate.providerId)?.name || rate.providerId;
     const normCarrier = rate.carrier.trim().toLowerCase();
@@ -1180,7 +1897,7 @@ class FulfillmentStore {
   }
 
   async addContact(contact: ContactPerson): Promise<ContactPerson> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     const providerName =
       this.state.providers.find((p) => p.id === contact.providerId)?.name || 'Neznámý operátor';
     this.state.contacts.push(contact);
@@ -1202,7 +1919,7 @@ class FulfillmentStore {
   }
 
   async addClient(client: ClientReference): Promise<ClientReference> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     const providerName =
       this.state.providers.find((p) => p.id === client.providerId)?.name || 'Neznámý operátor';
     this.state.clients.push(client);
@@ -1232,7 +1949,7 @@ class FulfillmentStore {
       >
     >,
   ): Promise<ClientReference | null> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     const cl = this.state.clients.find((x) => x.id === id);
     if (!cl) return null;
     const oldStatus = cl.status || 'active';
@@ -1260,7 +1977,7 @@ class FulfillmentStore {
   }
 
   async deleteClient(id: string, reason = 'Odstraněno uživatelem / neaktuální přiřazení'): Promise<boolean> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     const idx = this.state.clients.findIndex((x) => x.id === id);
     if (idx < 0) return false;
     const [removed] = this.state.clients.splice(idx, 1);
@@ -1287,7 +2004,7 @@ class FulfillmentStore {
   }
 
   async hasClientForProvider(providerId: string, clientName: string): Promise<boolean> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     const norm = clientName.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
     return this.state.clients.some(
       (c) =>
@@ -1297,7 +2014,7 @@ class FulfillmentStore {
   }
 
   async addFinancial(report: FinancialReport): Promise<FinancialReport> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     const providerName =
       this.state.providers.find((p) => p.id === report.providerId)?.name || 'Neznámý operátor';
     const existing = this.state.financials.find(
@@ -1342,7 +2059,7 @@ class FulfillmentStore {
   }
 
   async addProviderWithPrices(provider: Provider, prices: ServicePrice[]): Promise<Provider> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     this.state.providers.push(provider);
     await this.upsertProviderSql(provider);
     for (const p of prices) {
@@ -1366,7 +2083,7 @@ class FulfillmentStore {
   }
 
   async addMonitoredSource(source: MonitoredSource): Promise<MonitoredSource> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     this.state.sources.unshift(source);
     await this.upsertSourceSql(source);
     await this.recordChange({
@@ -1389,7 +2106,7 @@ class FulfillmentStore {
     sourceId: string,
     patch: Partial<Pick<MonitoredSource, 'lastCheckedAt' | 'lastStatus' | 'lastHttpCode' | 'lastArchiveId' | 'itemsExtracted'>>,
   ): Promise<MonitoredSource | null> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     const src = this.state.sources.find((s) => s.id === sourceId);
     if (!src) return null;
     Object.assign(src, patch);
@@ -1402,7 +2119,7 @@ class FulfillmentStore {
   }
 
   async addSearchQuery(sq: SearchQuerySource): Promise<SearchQuerySource> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     this.state.searchQueries.unshift(sq);
     await this.upsertSearchQuerySql(sq);
     await this.recordChange({
@@ -1437,7 +2154,7 @@ class FulfillmentStore {
       >
     >,
   ): Promise<SearchQuerySource | null> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     const sq = this.state.searchQueries.find((x) => x.id === id);
     if (!sq) return null;
     Object.assign(sq, patch);
@@ -1447,7 +2164,7 @@ class FulfillmentStore {
   }
 
   async hasContactPerson(providerId: string, fullName: string, linkedinUrl?: string): Promise<boolean> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     const normName = fullName.trim().toLowerCase();
     const normLi = (linkedinUrl || '').replace(/\/$/, '').toLowerCase();
     return this.state.contacts.some(
@@ -1459,7 +2176,7 @@ class FulfillmentStore {
   }
 
   async findProviderByNameOrHost(name: string, websiteUrl: string): Promise<Provider | undefined> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     const normName = name.toLowerCase().replace(/[^a-z0-9]/g, '');
     let host = '';
     try {
@@ -1483,13 +2200,13 @@ class FulfillmentStore {
   }
 
   async hasSourceUrl(url: string): Promise<boolean> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     const clean = url.replace(/\/$/, '').toLowerCase();
     return this.state.sources.some((s) => s.url.replace(/\/$/, '').toLowerCase() === clean);
   }
 
   async addWeeklyReport(report: WeeklyReportRecord): Promise<WeeklyReportRecord> {
-    await this.init();
+    await this.ensureDbStateSyncedForMutation();
     this.state.weeklyReports.unshift(report);
     await this.upsertReportSql(report);
     await this.recordChange({
@@ -1509,8 +2226,214 @@ class FulfillmentStore {
   }
 
   async getWeeklyReportById(id: string): Promise<WeeklyReportRecord | undefined> {
+    return this.cachedQuery(`report:${id}`, async () => {
+      if (this.pool) {
+        const [rows] = await this.pool.query('SELECT * FROM weekly_reports WHERE id = ? LIMIT 1', [
+          id,
+        ]);
+        const row = (rows as Array<Record<string, unknown>>)[0];
+        return row ? mapReportRow(row) : undefined;
+      }
+      return this.state.weeklyReports.find((r) => r.id === id);
+    });
+  }
+
+  /* ==================== AUTH USERS & SESSIONS (DB-FIRST) ==================== */
+
+  async findUserByUsername(username: string): Promise<StoredUserRecord | null> {
     await this.init();
-    return this.state.weeklyReports.find((r) => r.id === id);
+    const norm = username.trim().toLowerCase();
+    if (this.pool) {
+      const [rows] = await this.pool.query(
+        'SELECT * FROM app_users WHERE LOWER(username) = ? LIMIT 1',
+        [norm],
+      );
+      const row = (rows as Array<Record<string, unknown>>)[0];
+      return row ? mapUserRow(row) : null;
+    }
+    const users = this.state.users || [];
+    return users.find((u) => u.username.trim().toLowerCase() === norm) || null;
+  }
+
+  async findUserById(id: string): Promise<StoredUserRecord | null> {
+    await this.init();
+    if (this.pool) {
+      const [rows] = await this.pool.query('SELECT * FROM app_users WHERE id = ? LIMIT 1', [id]);
+      const row = (rows as Array<Record<string, unknown>>)[0];
+      return row ? mapUserRow(row) : null;
+    }
+    const users = this.state.users || [];
+    return users.find((u) => u.id === id) || null;
+  }
+
+  async upsertUser(user: StoredUserRecord): Promise<void> {
+    await this.init();
+    if (this.pool) {
+      await this.pool.execute(
+        `INSERT INTO app_users (id, username, password_hash, role, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE
+           username = VALUES(username),
+           password_hash = VALUES(password_hash),
+           role = VALUES(role),
+           updated_at = VALUES(updated_at)`,
+        [
+          user.id,
+          user.username,
+          user.passwordHash,
+          user.role,
+          toMysqlDatetime(user.createdAt),
+          toMysqlDatetime(user.updatedAt),
+        ],
+      );
+      return;
+    }
+    if (!Array.isArray(this.state.users)) this.state.users = [];
+    const idx = this.state.users.findIndex(
+      (u) => u.id === user.id || u.username.toLowerCase() === user.username.toLowerCase(),
+    );
+    if (idx >= 0) this.state.users[idx] = user;
+    else this.state.users.push(user);
+    await this.saveLocalState();
+  }
+
+  async countUsers(): Promise<number> {
+    await this.init();
+    if (this.pool) {
+      const [rows] = await this.pool.query('SELECT COUNT(*) AS cnt FROM app_users');
+      return Number((rows as Array<{ cnt?: number }>)[0]?.cnt || 0);
+    }
+    return (this.state.users || []).length;
+  }
+
+  async createSession(session: StoredSessionRecord): Promise<void> {
+    await this.init();
+    if (this.pool) {
+      await this.pool.execute(
+        `INSERT INTO auth_sessions (id, user_id, refresh_token_hash, last_activity_at, expires_at, revoked, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        [
+          session.id,
+          session.userId,
+          session.refreshTokenHash,
+          toMysqlDatetime(session.lastActivityAt),
+          toMysqlDatetime(session.expiresAt),
+          session.revoked ? 1 : 0,
+          toMysqlDatetime(session.createdAt),
+        ],
+      );
+      return;
+    }
+    if (!Array.isArray(this.state.sessions)) this.state.sessions = [];
+    this.state.sessions.push(session);
+    // Keep local session list tidy
+    if (this.state.sessions.length > 50) {
+      this.state.sessions = this.state.sessions.slice(-50);
+    }
+    await this.saveLocalState();
+  }
+
+  async findSessionById(id: string): Promise<StoredSessionRecord | null> {
+    await this.init();
+    if (this.pool) {
+      const [rows] = await this.pool.query('SELECT * FROM auth_sessions WHERE id = ? LIMIT 1', [
+        id,
+      ]);
+      const row = (rows as Array<Record<string, unknown>>)[0];
+      return row ? mapSessionRow(row) : null;
+    }
+    const sessions = this.state.sessions || [];
+    return sessions.find((s) => s.id === id) || null;
+  }
+
+  async findSessionByRefreshHash(refreshTokenHash: string): Promise<StoredSessionRecord | null> {
+    await this.init();
+    if (this.pool) {
+      const [rows] = await this.pool.query(
+        'SELECT * FROM auth_sessions WHERE refresh_token_hash = ? LIMIT 1',
+        [refreshTokenHash],
+      );
+      const row = (rows as Array<Record<string, unknown>>)[0];
+      return row ? mapSessionRow(row) : null;
+    }
+    const sessions = this.state.sessions || [];
+    return sessions.find((s) => s.refreshTokenHash === refreshTokenHash) || null;
+  }
+
+  async updateSessionActivity(
+    id: string,
+    lastActivityAt: string,
+    expiresAt: string,
+  ): Promise<void> {
+    await this.init();
+    if (this.pool) {
+      await this.pool.execute(
+        'UPDATE auth_sessions SET last_activity_at = ?, expires_at = ? WHERE id = ?',
+        [toMysqlDatetime(lastActivityAt), toMysqlDatetime(expiresAt), id],
+      );
+      return;
+    }
+    const sess = (this.state.sessions || []).find((s) => s.id === id);
+    if (sess) {
+      sess.lastActivityAt = lastActivityAt;
+      sess.expiresAt = expiresAt;
+      await this.saveLocalState();
+    }
+  }
+
+  async rotateSessionToken(
+    id: string,
+    newRefreshTokenHash: string,
+    lastActivityAt: string,
+    expiresAt: string,
+  ): Promise<void> {
+    await this.init();
+    if (this.pool) {
+      await this.pool.execute(
+        `UPDATE auth_sessions
+         SET refresh_token_hash = ?, last_activity_at = ?, expires_at = ?
+         WHERE id = ?`,
+        [
+          newRefreshTokenHash,
+          toMysqlDatetime(lastActivityAt),
+          toMysqlDatetime(expiresAt),
+          id,
+        ],
+      );
+      return;
+    }
+    const sess = (this.state.sessions || []).find((s) => s.id === id);
+    if (sess) {
+      sess.refreshTokenHash = newRefreshTokenHash;
+      sess.lastActivityAt = lastActivityAt;
+      sess.expiresAt = expiresAt;
+      await this.saveLocalState();
+    }
+  }
+
+  async revokeSession(id: string): Promise<void> {
+    await this.init();
+    if (this.pool) {
+      await this.pool.execute('UPDATE auth_sessions SET revoked = 1 WHERE id = ?', [id]);
+      return;
+    }
+    const sess = (this.state.sessions || []).find((s) => s.id === id);
+    if (sess) {
+      sess.revoked = true;
+      await this.saveLocalState();
+    }
+  }
+
+  async revokeAllUserSessions(userId: string): Promise<void> {
+    await this.init();
+    if (this.pool) {
+      await this.pool.execute('UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?', [userId]);
+      return;
+    }
+    for (const s of this.state.sessions || []) {
+      if (s.userId === userId) s.revoked = true;
+    }
+    await this.saveLocalState();
   }
 }
 

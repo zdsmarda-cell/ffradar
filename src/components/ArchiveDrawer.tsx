@@ -3,22 +3,21 @@ import { Download, ExternalLink, FileText, Languages, RefreshCw, X } from 'lucid
 import type {
   ArchivedSnapshot,
   ArchiveVariantKey,
-  DashboardPayload,
 } from '../types/fulfillment';
 import { useI18n } from '../i18n/I18nContext';
-import { apiUrl } from '../utils/api';
+import { authFetch, downloadAuthenticatedFile } from '../utils/api';
 import { formatBytes, formatDateTimeCz, isSafeHttpUrl } from '../utils/format';
 
 interface ArchiveDrawerProps {
   archiveId: string | null;
   onClose: () => void;
-  onDashboardUpdated?: (dashboard: DashboardPayload) => void;
+  onArchiveUpdated?: () => void;
 }
 
 export function ArchiveDrawer({
   archiveId,
   onClose,
-  onDashboardUpdated,
+  onArchiveUpdated,
 }: ArchiveDrawerProps) {
   const { lang, t } = useI18n();
   const [loading, setLoading] = useState(false);
@@ -34,10 +33,8 @@ export function ArchiveDrawer({
       setLoading(true);
       setError(null);
       try {
-        const res = await fetch(
-          apiUrl(
-            `/api/archives/${encodeURIComponent(id)}/content?lang=${encodeURIComponent(variant)}`,
-          ),
+        const res = await authFetch(
+          `/api/archives/${encodeURIComponent(id)}/content?lang=${encodeURIComponent(variant)}`,
         );
         const data = await res.json();
         if (!res.ok) {
@@ -81,7 +78,7 @@ export function ArchiveDrawer({
     setTranslating(true);
     setError(null);
     try {
-      const res = await fetch(apiUrl(`/api/archives/${encodeURIComponent(archiveId)}/translate`), {
+      const res = await authFetch(`/api/archives/${encodeURIComponent(archiveId)}/translate`, {
         method: 'POST',
       });
       const data = await res.json();
@@ -91,8 +88,8 @@ export function ArchiveDrawer({
             t('Nepodařilo se vygenerovat jazykové mutace.', 'Failed to generate language editions.'),
         );
       }
-      if (data.dashboard && onDashboardUpdated) {
-        onDashboardUpdated(data.dashboard);
+      if (onArchiveUpdated) {
+        onArchiveUpdated();
       }
       await loadVariant(archiveId, lang);
     } catch (err) {
@@ -285,17 +282,27 @@ export function ArchiveDrawer({
                   </span>
                 )}
 
-                <a
-                  href={apiUrl(
-                    `/api/archives/${encodeURIComponent(snapshot.id)}/download?lang=${encodeURIComponent(activeVariant)}`,
-                  )}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0"
+                <button
+                  type="button"
+                  onClick={() => {
+                    downloadAuthenticatedFile(
+                      `/api/archives/${encodeURIComponent(snapshot.id)}/download?lang=${encodeURIComponent(activeVariant)}`,
+                      activeFileName || snapshot.fileName,
+                    ).catch((err) =>
+                      setError(
+                        err instanceof Error
+                          ? err.message
+                          : t('Stažení archivu selhalo.', 'Archive download failed.'),
+                      ),
+                    );
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>
                     {t('Stáhnout', 'Download')} ({activeVariant.toUpperCase()})
                   </span>
-                </a>
+                </button>
               </div>
 
               <div>

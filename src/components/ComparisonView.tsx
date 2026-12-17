@@ -179,7 +179,8 @@ export function ComparisonView({
             {data.providers.length}
           </div>
           <div className="mt-1 text-xs text-slate-500">
-            {data.sources.length} {t('zdrojů', 'sources')} · {data.archives.length}{' '}
+            {data.counts?.sources ?? data.sources.length} {t('zdrojů', 'sources')} ·{' '}
+            {data.counts?.archives ?? data.archives.length}{' '}
             {t('archivovaných kopií', 'archived snapshots')}
           </div>
         </div>
@@ -219,7 +220,7 @@ export function ComparisonView({
             {t('Zachycené zprávy a události', 'Collected News & Events')}
           </div>
           <div className="mt-1.5 text-2xl font-bold font-mono tabular-nums text-slate-900">
-            {data.news.length}
+            {data.counts?.news ?? data.news.length}
           </div>
           <div className="mt-1 text-xs text-slate-500">
             {t('Poslední synchronizace', 'Last sync')} {formatDateCz(data.lastSyncAt, lang)}

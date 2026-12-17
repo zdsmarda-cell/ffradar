@@ -1,6 +1,6 @@
-import { Archive, ExternalLink } from 'lucide-react';
+import { Archive, Download, ExternalLink } from 'lucide-react';
 import { useI18n } from '../i18n/I18nContext';
-import { apiUrl } from '../utils/api';
+import { downloadAuthenticatedFile } from '../utils/api';
 import { formatDateCz, isSafeHttpUrl } from '../utils/format';
 
 interface SourceProvenanceProps {
@@ -22,15 +22,11 @@ export function SourceProvenance({
 }: SourceProvenanceProps) {
   const { lang, t } = useI18n();
   const isInternalApi = sourceUrl.startsWith('/api/');
-  const safeUrl = isInternalApi
-    ? apiUrl(sourceUrl)
-    : isSafeHttpUrl(sourceUrl)
-      ? sourceUrl
-      : null;
+  const safeUrl = !isInternalApi && isSafeHttpUrl(sourceUrl) ? sourceUrl : null;
   const label =
     sourceName ||
     (isInternalApi
-      ? t('API soubor', 'API file')
+      ? t('PDF report', 'PDF report')
       : safeUrl
         ? new URL(safeUrl).hostname.replace(/^www\./, '')
         : t('Zdroj', 'Source'));
@@ -45,7 +41,19 @@ export function SourceProvenance({
         {formatDateCz(updatedAt, lang)}
       </span>
       <span aria-hidden="true">·</span>
-      {safeUrl ? (
+      {isInternalApi ? (
+        <button
+          type="button"
+          onClick={() => {
+            downloadAuthenticatedFile(sourceUrl, 'fulfillradar_report.pdf').catch(() => {});
+          }}
+          className="inline-flex items-center gap-1 text-slate-600 hover:text-[#1D4ED8] hover:underline transition-colors max-w-[200px] truncate cursor-pointer"
+          title={sourceUrl}
+        >
+          <span className="truncate">{label}</span>
+          <Download className="w-3 h-3 shrink-0" />
+        </button>
+      ) : safeUrl ? (
         <a
           href={safeUrl}
           target="_blank"

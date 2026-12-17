@@ -24,7 +24,7 @@ import {
   isSafeHttpUrl,
   sourceTypeLabel,
 } from '../utils/format';
-import { apiUrl } from '../utils/api';
+import { downloadAuthenticatedFile } from '../utils/api';
 import { SourceProvenance } from './SourceProvenance';
 
 /* ==================== CONTACTS VIEW ==================== */
@@ -988,13 +988,18 @@ export function SourcesView({
             )}
           </p>
         </div>
-        <a
-          href={apiUrl('/api/schema.sql')}
-          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md whitespace-nowrap shrink-0 transition-colors"
+        <button
+          type="button"
+          onClick={() => {
+            downloadAuthenticatedFile('/api/schema.sql', 'fulfillradar_mariadb_schema.sql').catch(
+              () => {},
+            );
+          }}
+          className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md whitespace-nowrap shrink-0 transition-colors cursor-pointer"
         >
           <Download className="w-3.5 h-3.5" />
           <span>{t('Stáhnout MariaDB schema.sql', 'Download MariaDB schema.sql')}</span>
-        </a>
+        </button>
       </section>
     </div>
   );
@@ -1248,13 +1253,19 @@ export function WeeklyReportsView({
               </div>
             </div>
 
-            <a
-              href={apiUrl(`/api/reports/${encodeURIComponent(rep.id)}/download`)}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0 self-start"
+            <button
+              type="button"
+              onClick={() => {
+                downloadAuthenticatedFile(
+                  `/api/reports/${encodeURIComponent(rep.id)}/download`,
+                  rep.fileName,
+                ).catch(() => {});
+              }}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0 self-start cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
               <span>{t('Stáhnout PDF', 'Download PDF')}</span>
-            </a>
+            </button>
           </div>
         ))}
       </section>

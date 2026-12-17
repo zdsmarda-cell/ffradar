@@ -7,6 +7,14 @@ import express from 'express';
 import { MARIADB_SCHEMA_SQL } from './src/server/db/schemaSql.ts';
 import { store } from './src/server/db/store.ts';
 import {
+  authenticateWithCredentials,
+  changeUserPassword,
+  createJwtAuthMiddleware,
+  refreshAuthSession,
+  revokeSessionByRefreshOrId,
+  type AuthenticatedRequest,
+} from './src/server/services/auth.ts';
+import {
   ensureSnapshotVariants,
   fetchAndArchiveUrl,
   readArchiveVariant,
@@ -91,8 +99,8 @@ function scheduleAutomation() {
   // Weekly automatic PDF report check every 6 hours
   setInterval(async () => {
     try {
-      const dash = await store.getDashboard();
-      const latest = dash.weeklyReports[0];
+      const { weeklyReports } = await store.getReportsData();
+      const latest = weeklyReports[0];
       const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
       if (!latest || Date.now() - new Date(latest.createdAt).getTime() >= sevenDaysMs) {
         console.log('[Scheduler] Generating automated weekly PDF summary...');
@@ -108,8 +116,8 @@ function scheduleAutomation() {
 
 async function startServer() {
   await store.init();
-  const initialData = await store.getDashboard();
-  if (initialData.weeklyReports.length === 0) {
+  const initialReports = await store.getReportsData();
+  if (initialReports.weeklyReports.length === 0) {
     try {
       await generateWeeklyPdfReport('auto_weekly');
     } catch (err) {
@@ -168,13 +176,245 @@ async function startServer() {
     next();
   });
 
+  /* ==================== PUBLIC AUTH ENDPOINTS ==================== */
+
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      const body = (req.body || {}) as { username?: string; password?: string };
+      if (typeof body.username !== 'string' || typeof body.password !== 'string') {
+        res.status(400).json({ error: 'Zadejte uživatelské jméno a heslo.' });
+        return;
+      }
+      const tokens = await authenticateWithCredentials(store, body.username, body.password);
+      if (!tokens) {
+        res.status(401).json({ error: 'Neplatné přihlašovací údaje.' });
+        return;
+      }
+      res.json(tokens);
+    } catch (err) {
+      console.error('POST /api/auth/login error:', err);
+      res.status(500).json({ error: 'Přihlášení selhalo.' });
+    }
+  });
+
+  app.post('/api/auth/refresh', async (req, res) => {
+    try {
+      const body = (req.body || {}) as { refreshToken?: string };
+      if (typeof body.refreshToken !== 'string' || !body.refreshToken.trim()) {
+        res.status(401).json({ error: 'Chybí refresh token.', code: 'INVALID_REFRESH' });
+        return;
+      }
+      const result = await refreshAuthSession(store, body.refreshToken);
+      if (!result.tokens) {
+        res.status(401).json({
+          error:
+            result.code === 'SESSION_IDLE_EXPIRED'
+              ? 'Relace vypršela po 24 hodinách nečinnosti. Přihlaste se prosím znovu.'
+              : 'Neplatný refresh token.',
+          code: result.code || 'INVALID_REFRESH',
+        });
+        return;
+      }
+      res.json(result.tokens);
+    } catch (err) {
+      console.error('POST /api/auth/refresh error:', err);
+      res.status(500).json({ error: 'Obnovení relace selhalo.' });
+    }
+  });
+
+  app.post('/api/auth/logout', async (req, res) => {
+    try {
+      const body = (req.body || {}) as { refreshToken?: string };
+      await revokeSessionByRefreshOrId(store, {
+        refreshToken: typeof body.refreshToken === 'string' ? body.refreshToken : undefined,
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('POST /api/auth/logout error:', err);
+      res.status(500).json({ error: 'Odhlášení selhalo.' });
+    }
+  });
+
+  /* ==================== JWT GUARD FOR ALL /api/* ROUTES ==================== */
+
+  const requireJwtAuth = createJwtAuthMiddleware(store);
+  app.use('/api', requireJwtAuth);
+
+  app.get('/api/auth/me', (req: AuthenticatedRequest, res) => {
+    res.json({ user: req.authUser, sessionId: req.authSessionId });
+  });
+
+  app.post('/api/auth/change-password', async (req: AuthenticatedRequest, res) => {
+    try {
+      const body = (req.body || {}) as { currentPassword?: string; newPassword?: string };
+      if (!req.authUser || !body.currentPassword || !body.newPassword) {
+        res.status(400).json({ error: 'Vyplňte současné i nové heslo.' });
+        return;
+      }
+      const out = await changeUserPassword(
+        store,
+        req.authUser.id,
+        body.currentPassword,
+        body.newPassword,
+      );
+      if (!out.ok) {
+        res.status(400).json({ error: out.error || 'Změna hesla selhala.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('POST /api/auth/change-password error:', err);
+      res.status(500).json({ error: 'Změna hesla selhala.' });
+    }
+  });
+
+  /* ==================== LAZY / SCOPED DB-FIRST READ ENDPOINTS ==================== */
+
+  app.get('/api/overview', async (_req, res) => {
+    try {
+      const overview = await store.getOverview();
+      res.json(overview);
+    } catch (err) {
+      console.error('GET /api/overview error:', err);
+      res.status(500).json({ error: 'Nepodařilo se načíst přehled.' });
+    }
+  });
+
+  app.get('/api/tabs/comparison', async (_req, res) => {
+    try {
+      res.json(await store.getComparisonData());
+    } catch (err) {
+      console.error('GET /api/tabs/comparison error:', err);
+      res.status(500).json({ error: 'Nepodařilo se načíst srovnání operátorů.' });
+    }
+  });
+
+  app.get('/api/tabs/shipping', async (req, res) => {
+    try {
+      res.json(
+        await store.getShippingData({
+          country: typeof req.query.country === 'string' ? req.query.country : undefined,
+          carrier: typeof req.query.carrier === 'string' ? req.query.carrier : undefined,
+          deliveryType:
+            typeof req.query.deliveryType === 'string' ? req.query.deliveryType : undefined,
+        }),
+      );
+    } catch (err) {
+      console.error('GET /api/tabs/shipping error:', err);
+      res.status(500).json({ error: 'Nepodařilo se načíst tarify dopravy.' });
+    }
+  });
+
+  app.get('/api/tabs/fees-reviews', async (req, res) => {
+    try {
+      res.json(
+        await store.getFeesReviewsData(
+          typeof req.query.providerId === 'string' ? req.query.providerId : undefined,
+        ),
+      );
+    } catch (err) {
+      console.error('GET /api/tabs/fees-reviews error:', err);
+      res.status(500).json({ error: 'Nepodařilo se načíst poplatky a recenze.' });
+    }
+  });
+
+  app.get('/api/tabs/news', async (req, res) => {
+    try {
+      res.json(
+        await store.getNewsData({
+          category: typeof req.query.category === 'string' ? req.query.category : undefined,
+          providerId: typeof req.query.providerId === 'string' ? req.query.providerId : undefined,
+          q: typeof req.query.q === 'string' ? req.query.q : undefined,
+          limit: typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined,
+        }),
+      );
+    } catch (err) {
+      console.error('GET /api/tabs/news error:', err);
+      res.status(500).json({ error: 'Nepodařilo se načíst zprávy.' });
+    }
+  });
+
+  app.get('/api/tabs/finance-clients', async (req, res) => {
+    try {
+      res.json(
+        await store.getFinanceClientsData(
+          typeof req.query.providerId === 'string' ? req.query.providerId : undefined,
+        ),
+      );
+    } catch (err) {
+      console.error('GET /api/tabs/finance-clients error:', err);
+      res.status(500).json({ error: 'Nepodařilo se načíst finance a klienty.' });
+    }
+  });
+
+  app.get('/api/tabs/contacts', async (req, res) => {
+    try {
+      res.json(
+        await store.getContactsData(
+          typeof req.query.providerId === 'string' ? req.query.providerId : undefined,
+        ),
+      );
+    } catch (err) {
+      console.error('GET /api/tabs/contacts error:', err);
+      res.status(500).json({ error: 'Nepodařilo se načíst kontakty.' });
+    }
+  });
+
+  app.get('/api/tabs/sources', async (_req, res) => {
+    try {
+      res.json(await store.getSourcesData());
+    } catch (err) {
+      console.error('GET /api/tabs/sources error:', err);
+      res.status(500).json({ error: 'Nepodařilo se načíst zdroje.' });
+    }
+  });
+
+  app.get('/api/tabs/history', async (req, res) => {
+    try {
+      res.json(
+        await store.getHistoryData({
+          entityType: typeof req.query.entityType === 'string' ? req.query.entityType : undefined,
+          providerId: typeof req.query.providerId === 'string' ? req.query.providerId : undefined,
+          q: typeof req.query.q === 'string' ? req.query.q : undefined,
+          limit: typeof req.query.limit === 'string' ? Number(req.query.limit) : undefined,
+        }),
+      );
+    } catch (err) {
+      console.error('GET /api/tabs/history error:', err);
+      res.status(500).json({ error: 'Nepodařilo se načíst historii změn.' });
+    }
+  });
+
+  app.get('/api/tabs/reports', async (_req, res) => {
+    try {
+      res.json(await store.getReportsData());
+    } catch (err) {
+      console.error('GET /api/tabs/reports error:', err);
+      res.status(500).json({ error: 'Nepodařilo se načíst týdenní reporty.' });
+    }
+  });
+
+  app.get('/api/providers/:id/detail', async (req, res) => {
+    try {
+      const detail = await store.getProviderDetail(req.params.id);
+      if (!detail) {
+        res.status(404).json({ error: 'Operátor nebyl nalezen.' });
+        return;
+      }
+      res.json(detail);
+    } catch (err) {
+      console.error('GET /api/providers/:id/detail error:', err);
+      res.status(500).json({ error: 'Nepodařilo se načíst detail operátora.' });
+    }
+  });
+
   app.get('/api/dashboard', async (_req, res) => {
     try {
-      const payload = await store.getDashboard();
-      res.json(payload);
+      const overview = await store.getOverview();
+      res.json(overview);
     } catch (err) {
       console.error('GET /api/dashboard error:', err);
-      res.status(500).json({ error: 'Nepodařilo se načíst data dashboardu.' });
+      res.status(500).json({ error: 'Nepodařilo se načíst přehled.' });
     }
   });
 
@@ -190,7 +430,7 @@ async function startServer() {
         providerId: typeof body.providerId === 'string' ? body.providerId : undefined,
         customTopic: typeof body.customTopic === 'string' ? body.customTopic.slice(0, 220) : undefined,
       });
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.json({ result, dashboard });
     } catch (err) {
       console.error('POST /api/sync error:', err);
@@ -216,7 +456,7 @@ async function startServer() {
         country: country.trim().slice(0, 80),
         websiteUrl: websiteUrl.trim(),
       });
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.status(201).json({ ...out, dashboard });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Nepodařilo se přidat operátora.';
@@ -241,7 +481,7 @@ async function startServer() {
         return;
       }
       const parsed = await validateSafePublicUrl(body.url.trim());
-      const dash = await store.getDashboard();
+      const dash = await store.getOverview();
       const matchedProvider = body.providerId
         ? dash.providers.find((p) => p.id === body.providerId)
         : null;
@@ -272,7 +512,7 @@ async function startServer() {
       };
 
       await store.addMonitoredSource(newSource);
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.status(201).json({ source: newSource, dashboard });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Nepodařilo se přidat zdroj.';
@@ -311,7 +551,7 @@ async function startServer() {
         notes: (body.notes || '').trim().slice(0, 320),
       };
       await store.addSearchQuery(sq);
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.status(201).json({ searchQuery: sq, dashboard });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Nepodařilo se přidat vyhledávací frázi.';
@@ -332,7 +572,7 @@ async function startServer() {
         res.status(404).json({ error: 'Vyhledávací fráze nebyla nalezena.' });
         return;
       }
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.json({ searchQuery: updated, dashboard });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Úprava fráze selhala.';
@@ -346,7 +586,7 @@ async function startServer() {
       const result = await runSearchDiscovery(
         typeof body.queryId === 'string' && body.queryId.trim() ? body.queryId.trim() : undefined,
       );
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.json({ result, dashboard });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'AI vyhledávání podle frází selhalo.';
@@ -380,7 +620,7 @@ async function startServer() {
         updatedAt: new Date().toISOString(),
       };
       await store.addContact(contact);
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.status(201).json({ contact, dashboard });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Nepodařilo se uložit kontakt.';
@@ -396,7 +636,7 @@ async function startServer() {
           ? body.providerId.trim()
           : undefined,
       );
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.json({ result, dashboard });
     } catch (err) {
       const message =
@@ -458,7 +698,7 @@ async function startServer() {
         updatedAt: new Date().toISOString(),
       };
       await store.addClient(client);
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.status(201).json({ client, dashboard });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Nepodařilo se uložit klienta.';
@@ -485,7 +725,7 @@ async function startServer() {
         res.status(404).json({ error: 'Klient nebyl nalezen.' });
         return;
       }
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.json({ client: updated, dashboard });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Úprava klienta selhala.';
@@ -504,7 +744,7 @@ async function startServer() {
         res.status(404).json({ error: 'Klient nebyl nalezen.' });
         return;
       }
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.json({ ok: true, dashboard });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Odebrání klienta selhalo.';
@@ -520,7 +760,7 @@ async function startServer() {
           ? body.providerId.trim()
           : undefined,
       );
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.json({ result, dashboard });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Ověření klientů selhalo.';
@@ -536,7 +776,7 @@ async function startServer() {
           ? body.providerId.trim()
           : undefined,
       );
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.json({ result, dashboard });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Dohledání ověřených klientů selhalo.';
@@ -581,7 +821,7 @@ async function startServer() {
       };
 
       await store.addFinancial(report);
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.status(201).json({ report, dashboard });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Nepodařilo se uložit finanční výsledek.';
@@ -616,7 +856,7 @@ async function startServer() {
         res.status(404).json({ error: 'Cenová položka nebyla nalezena.' });
         return;
       }
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.json({ price: updated, dashboard });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Aktualizace ceny selhala.';
@@ -704,7 +944,7 @@ async function startServer() {
       };
 
       const saved = await store.addOrUpdateShippingRate(rate);
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.status(201).json({ rate: saved, dashboard });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Uložení tarifu dopravy selhalo.';
@@ -730,7 +970,7 @@ async function startServer() {
             ? body.providerId.trim()
             : undefined,
       });
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.json({ result, dashboard });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'AI dohledání tarifů dopravy selhalo.';
@@ -796,7 +1036,7 @@ async function startServer() {
       }
       const updated = await ensureSnapshotVariants(snap, undefined, { forceAi: true });
       await store.addArchive(updated);
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.json({ snapshot: updated, dashboard });
     } catch (err) {
       console.error('POST /api/archives/:id/translate error:', err);
@@ -811,7 +1051,7 @@ async function startServer() {
       const body = (req.body || {}) as { lang?: string };
       const lang: AppLanguage = body.lang === 'en' ? 'en' : 'cs';
       const report = await generateWeeklyPdfReport('manual', lang);
-      const dashboard = await store.getDashboard();
+      const dashboard = await store.getOverview();
       res.status(201).json({ report, dashboard });
     } catch (err) {
       console.error('POST /api/reports/generate error:', err);

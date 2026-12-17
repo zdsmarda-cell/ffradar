@@ -6,6 +6,7 @@ import {
   FileDown,
   Globe,
   History,
+  LogOut,
   Menu,
   Newspaper,
   RefreshCw,
@@ -16,9 +17,11 @@ import {
 import type {
   ClientRelationshipStatus,
   DashboardPayload,
+  OverviewPayload,
   ServicePrice,
 } from './types/fulfillment';
 import { useI18n } from './i18n/I18nContext';
+import { LoginView } from './components/LoginView';
 import { ComparisonView } from './components/ComparisonView';
 import { ShippingComparisonView } from './components/ShippingComparisonView';
 import { FeesReviewsView } from './components/FeesReviewsView';
@@ -32,7 +35,13 @@ import {
 } from './components/ContactsSourcesHistoryViews';
 import { ArchiveDrawer } from './components/ArchiveDrawer';
 import { ProviderDetailDrawer } from './components/ProviderDetailDrawer';
-import { apiUrl } from './utils/api';
+import {
+  authFetch,
+  getAuthState,
+  logoutUser,
+  subscribeAuthState,
+  type ClientAuthState,
+} from './utils/api';
 import { formatDateTimeCz } from './utils/format';
 
 type TabId =
@@ -45,6 +54,18 @@ type TabId =
   | 'sources'
   | 'history'
   | 'reports';
+
+const TAB_ENDPOINTS: Record<TabId, string> = {
+  comparison: '/api/tabs/comparison',
+  shipping: '/api/tabs/shipping',
+  fees_reviews: '/api/tabs/fees-reviews',
+  news: '/api/tabs/news',
+  finance_clients: '/api/tabs/finance-clients',
+  contacts: '/api/tabs/contacts',
+  sources: '/api/tabs/sources',
+  history: '/api/tabs/history',
+  reports: '/api/tabs/reports',
+};
 
 const NAV_ITEMS: Array<{
   id: TabId;
@@ -128,11 +149,57 @@ const NAV_ITEMS: Array<{
   },
 ];
 
+function createEmptyDashboard(overview: OverviewPayload): DashboardPayload {
+  return {
+    storageEngine: overview.storageEngine,
+    mariadbConfigured: overview.mariadbConfigured,
+    lastSyncAt: overview.lastSyncAt,
+    nextSyncAt: overview.nextSyncAt,
+    nextWeeklyReportAt: overview.nextWeeklyReportAt,
+    counts: overview.counts,
+    providers: overview.providers,
+    prices: [],
+    shippingRates: [],
+    hiddenFees: [],
+    reviews: [],
+    news: [],
+    contacts: [],
+    financials: [],
+    clients: [],
+    sources: [],
+    searchQueries: [],
+    archives: [],
+    changeHistory: [],
+    weeklyReports: [],
+  };
+}
+
+function mergeOverview(
+  prev: DashboardPayload | null,
+  overview: OverviewPayload,
+): DashboardPayload {
+  if (!prev) {
+    return createEmptyDashboard(overview);
+  }
+  return {
+    ...prev,
+    storageEngine: overview.storageEngine,
+    mariadbConfigured: overview.mariadbConfigured,
+    lastSyncAt: overview.lastSyncAt,
+    nextSyncAt: overview.nextSyncAt,
+    nextWeeklyReportAt: overview.nextWeeklyReportAt,
+    counts: overview.counts,
+    providers: overview.providers,
+  };
+}
+
 export default function App() {
   const { lang, setLang, t } = useI18n();
+  const [auth, setAuth] = useState<ClientAuthState>(() => getAuthState());
   const [activeTab, setActiveTab] = useState<TabId>('comparison');
   const [data, setData] = useState<DashboardPayload | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
+  const [tabLoading, setTabLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -150,27 +217,137 @@ export default function App() {
   const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  const loadDashboard = useCallback(async () => {
-    try {
-      setError(null);
-      const res = await fetch(apiUrl('/api/dashboard'));
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || t('Nepodařilo se načíst data.', 'Failed to load dashboard data.'));
-      setData(json as DashboardPayload);
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : t('Chyba při komunikaci se serverem.', 'Server communication error.'),
+  useEffect(() => {
+    return subscribeAuthState((next) => {
+      setAuth(next);
+      if (!next.authenticated) {
+        setData(null);
+        setSelectedArchiveId(null);
+        setSelectedProviderId(null);
+        setMobileMenuOpen(false);
+        setError(null);
+        setNotice(null);
+      }
+    });
+  }, []);
+
+  const loadOverview = useCallback(async () => {
+    const res = await authFetch('/api/overview');
+    const json = await res.json();
+    if (!res.ok) {
+      throw new Error(
+        json.error || t('Nepodařilo se načíst přehled.', 'Failed to load overview.'),
       );
-    } finally {
-      setLoading(false);
     }
+    const overview = json as OverviewPayload;
+    setData((prev) => mergeOverview(prev, overview));
+    return overview;
   }, [t]);
 
+  const loadTabData = useCallback(
+    async (tab: TabId) => {
+      setTabLoading(true);
+      try {
+        const res = await authFetch(TAB_ENDPOINTS[tab]);
+        const json = await res.json();
+        if (!res.ok) {
+          throw new Error(
+            json.error || t('Nepodařilo se načíst data záložky.', 'Failed to load tab data.'),
+          );
+        }
+        setData((prev) => {
+          if (!prev) return prev;
+          return {
+            ...prev,
+            ...(json as Partial<DashboardPayload>),
+          };
+        });
+      } finally {
+        setTabLoading(false);
+      }
+    },
+    [t],
+  );
+
+  const loadActiveView = useCallback(
+    async (tab: TabId) => {
+      setError(null);
+      if (!data) setLoading(true);
+      try {
+        const [overviewRes, tabRes] = await Promise.all([
+          authFetch('/api/overview'),
+          authFetch(TAB_ENDPOINTS[tab]),
+        ]);
+        const [overviewJson, tabJson] = await Promise.all([
+          overviewRes.json(),
+          tabRes.json(),
+        ]);
+        if (!overviewRes.ok) {
+          throw new Error(
+            overviewJson.error || t('Nepodařilo se načíst přehled.', 'Failed to load overview.'),
+          );
+        }
+        if (!tabRes.ok) {
+          throw new Error(
+            tabJson.error || t('Nepodařilo se načíst data záložky.', 'Failed to load tab data.'),
+          );
+        }
+        setData((prev) => ({
+          ...mergeOverview(prev, overviewJson as OverviewPayload),
+          ...(tabJson as Partial<DashboardPayload>),
+        }));
+      } catch (err) {
+        if (getAuthState().authenticated) {
+          setError(
+            err instanceof Error
+              ? err.message
+              : t('Chyba při komunikaci se serverem.', 'Server communication error.'),
+          );
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [t],
+  );
+
+  // Initial load after login
   useEffect(() => {
-    loadDashboard();
-  }, [loadDashboard]);
+    if (!auth.authenticated) return;
+    void loadActiveView(activeTab);
+    // Only trigger when authentication status transitions to authenticated
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [auth.authenticated]);
+
+  // Lazy load ONLY the newly selected tab whenever user switches tabs
+  const handleSelectTab = (nextTab: TabId) => {
+    setActiveTab(nextTab);
+    setMobileMenuOpen(false);
+    if (!auth.authenticated) return;
+    setError(null);
+    void loadTabData(nextTab).catch((err) => {
+      if (getAuthState().authenticated) {
+        setError(
+          err instanceof Error
+            ? err.message
+            : t('Nepodařilo se načíst záložku.', 'Failed to load tab.'),
+        );
+      }
+    });
+  };
+
+  const applyMutationOverviewAndReloadTab = useCallback(
+    async (maybeOverview: OverviewPayload | undefined, tabToReload: TabId) => {
+      if (maybeOverview) {
+        setData((prev) => mergeOverview(prev, maybeOverview));
+      } else {
+        await loadOverview();
+      }
+      await loadTabData(tabToReload);
+    },
+    [loadOverview, loadTabData],
+  );
 
   const showNotice = (msg: string) => {
     setNotice(msg);
@@ -188,14 +365,14 @@ export default function App() {
     else setSyncing(true);
     setError(null);
     try {
-      const res = await fetch(apiUrl('/api/sync'), {
+      const res = await authFetch('/api/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(opts || {}),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || t('Synchronizace selhala.', 'Synchronization failed.'));
-      if (json.dashboard) setData(json.dashboard);
+      await applyMutationOverviewAndReloadTab(json.dashboard as OverviewPayload | undefined, activeTab);
       if (json.result?.message) showNotice(json.result.message);
     } catch (err) {
       setError(err instanceof Error ? err.message : t('Synchronizace selhala.', 'Synchronization failed.'));
@@ -209,15 +386,15 @@ export default function App() {
     setGeneratingPdf(true);
     setError(null);
     try {
-      const res = await fetch(apiUrl('/api/reports/generate'), {
+      const res = await authFetch('/api/reports/generate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ lang }),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || t('Generování PDF selhalo.', 'PDF generation failed.'));
-      if (json.dashboard) setData(json.dashboard);
       setActiveTab('reports');
+      await applyMutationOverviewAndReloadTab(json.dashboard as OverviewPayload | undefined, 'reports');
       showNotice(
         t(
           `Vygenerován týdenní PDF report ${json.report?.fileName || ''}.`,
@@ -238,14 +415,14 @@ export default function App() {
   }) => {
     setSyncing(true);
     try {
-      const res = await fetch(apiUrl('/api/providers/research'), {
+      const res = await authFetch('/api/providers/research', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || t('Rešerše selhala.', 'Operator research failed.'));
-      if (json.dashboard) setData(json.dashboard);
+      await applyMutationOverviewAndReloadTab(json.dashboard as OverviewPayload | undefined, activeTab);
       showNotice(json.message || t('Operátor byl přidán.', 'Operator added.'));
     } finally {
       setSyncing(false);
@@ -258,14 +435,14 @@ export default function App() {
     priceEur: number,
     sourceUrl: string,
   ) => {
-    const res = await fetch(apiUrl('/api/prices/update'), {
+    const res = await authFetch('/api/prices/update', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ providerId, serviceType, priceEur, sourceUrl }),
     });
     const json = await res.json();
     if (!res.ok) throw new Error(json.error || t('Úprava ceny selhala.', 'Price update failed.'));
-    if (json.dashboard) setData(json.dashboard);
+    await applyMutationOverviewAndReloadTab(json.dashboard as OverviewPayload | undefined, activeTab);
     showNotice(
       t(
         'Cena byla upravena a změna zapsána do historie.',
@@ -275,14 +452,14 @@ export default function App() {
   };
 
   const postAndRefresh = async (endpoint: string, payload: Record<string, unknown>, successMsg: string) => {
-    const res = await fetch(apiUrl(endpoint), {
+    const res = await authFetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
     const json = await res.json();
     if (!res.ok) throw new Error(json.error || t('Operace selhala.', 'Operation failed.'));
-    if (json.dashboard) setData(json.dashboard);
+    await applyMutationOverviewAndReloadTab(json.dashboard as OverviewPayload | undefined, activeTab);
     showNotice(successMsg);
   };
 
@@ -291,14 +468,14 @@ export default function App() {
     else setRunningAllDiscovery(true);
     setError(null);
     try {
-      const res = await fetch(apiUrl('/api/search-queries/run'), {
+      const res = await authFetch('/api/search-queries/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(queryId ? { queryId } : {}),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || t('AI vyhledávání selhalo.', 'AI search discovery failed.'));
-      if (json.dashboard) setData(json.dashboard);
+      await applyMutationOverviewAndReloadTab(json.dashboard as OverviewPayload | undefined, activeTab);
       if (json.result?.message) showNotice(json.result.message);
     } catch (err) {
       setError(err instanceof Error ? err.message : t('AI vyhledávání selhalo.', 'AI search discovery failed.'));
@@ -314,14 +491,14 @@ export default function App() {
   ) => {
     setError(null);
     try {
-      const res = await fetch(apiUrl(`/api/search-queries/${encodeURIComponent(id)}`), {
+      const res = await authFetch(`/api/search-queries/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(patch),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || t('Úprava fráze selhala.', 'Query update failed.'));
-      if (json.dashboard) setData(json.dashboard);
+      await applyMutationOverviewAndReloadTab(json.dashboard as OverviewPayload | undefined, activeTab);
     } catch (err) {
       setError(err instanceof Error ? err.message : t('Úprava fráze selhala.', 'Query update failed.'));
     }
@@ -331,14 +508,14 @@ export default function App() {
     setDiscoveringLinkedIn(true);
     setError(null);
     try {
-      const res = await fetch(apiUrl('/api/contacts/discover-linkedin'), {
+      const res = await authFetch('/api/contacts/discover-linkedin', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(providerId ? { providerId } : {}),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || t('Dohledání na LinkedInu selhalo.', 'LinkedIn discovery failed.'));
-      if (json.dashboard) setData(json.dashboard);
+      await applyMutationOverviewAndReloadTab(json.dashboard as OverviewPayload | undefined, activeTab);
       if (json.result?.message) showNotice(json.result.message);
     } catch (err) {
       setError(err instanceof Error ? err.message : t('Dohledání na LinkedInu selhalo.', 'LinkedIn discovery failed.'));
@@ -351,14 +528,14 @@ export default function App() {
     setVerifyingClients(true);
     setError(null);
     try {
-      const res = await fetch(apiUrl('/api/clients/verify'), {
+      const res = await authFetch('/api/clients/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(providerId ? { providerId } : {}),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || t('AI ověření klientů selhalo.', 'AI client verification failed.'));
-      if (json.dashboard) setData(json.dashboard);
+      await applyMutationOverviewAndReloadTab(json.dashboard as OverviewPayload | undefined, activeTab);
       if (json.result?.message) showNotice(json.result.message);
     } catch (err) {
       setError(err instanceof Error ? err.message : t('AI ověření klientů selhalo.', 'AI client verification failed.'));
@@ -371,14 +548,14 @@ export default function App() {
     setDiscoveringClients(true);
     setError(null);
     try {
-      const res = await fetch(apiUrl('/api/clients/discover'), {
+      const res = await authFetch('/api/clients/discover', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(providerId ? { providerId } : {}),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || t('Dohledání referencí klientů selhalo.', 'Client discovery failed.'));
-      if (json.dashboard) setData(json.dashboard);
+      await applyMutationOverviewAndReloadTab(json.dashboard as OverviewPayload | undefined, activeTab);
       if (json.result?.message) showNotice(json.result.message);
     } catch (err) {
       setError(err instanceof Error ? err.message : t('Dohledání referencí klientů selhalo.', 'Client discovery failed.'));
@@ -390,7 +567,7 @@ export default function App() {
   const handleUpdateClientStatus = async (id: string, status: ClientRelationshipStatus) => {
     setError(null);
     try {
-      const res = await fetch(apiUrl(`/api/clients/${encodeURIComponent(id)}`), {
+      const res = await authFetch(`/api/clients/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -404,7 +581,7 @@ export default function App() {
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || t('Aktualizace stavu klienta selhala.', 'Client status update failed.'));
-      if (json.dashboard) setData(json.dashboard);
+      await applyMutationOverviewAndReloadTab(json.dashboard as OverviewPayload | undefined, activeTab);
       showNotice(
         t(
           'Stav klienta byl aktualizován a zaznamenán do historie změn.',
@@ -423,10 +600,10 @@ export default function App() {
   const handleDeleteClient = async (id: string) => {
     setError(null);
     try {
-      const res = await fetch(apiUrl(`/api/clients/${encodeURIComponent(id)}`), { method: 'DELETE' });
+      const res = await authFetch(`/api/clients/${encodeURIComponent(id)}`, { method: 'DELETE' });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || t('Odebrání klienta selhalo.', 'Failed to remove client.'));
-      if (json.dashboard) setData(json.dashboard);
+      await applyMutationOverviewAndReloadTab(json.dashboard as OverviewPayload | undefined, activeTab);
       showNotice(
         t(
           'Klient byl odebrán a změna zaznamenána do historie.',
@@ -446,14 +623,14 @@ export default function App() {
     setResearchingShipping(true);
     setError(null);
     try {
-      const res = await fetch(apiUrl('/api/shipping/research'), {
+      const res = await authFetch('/api/shipping/research', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || t('AI dohledání tarifů dopravy selhalo.', 'AI shipping research failed.'));
-      if (json.dashboard) setData(json.dashboard);
+      await applyMutationOverviewAndReloadTab(json.dashboard as OverviewPayload | undefined, activeTab);
       if (json.result?.message) showNotice(json.result.message);
     } catch (err) {
       setError(err instanceof Error ? err.message : t('AI dohledání tarifů dopravy selhalo.', 'AI shipping research failed.'));
@@ -461,6 +638,11 @@ export default function App() {
       setResearchingShipping(false);
     }
   };
+
+  // Gate entire application behind login screen until JWT session is active
+  if (!auth.authenticated) {
+    return <LoginView logoutReason={auth.logoutReason} />;
+  }
 
   const activeNav = NAV_ITEMS.find((item) => item.id === activeTab) || NAV_ITEMS[0];
 
@@ -509,7 +691,7 @@ export default function App() {
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setActiveTab(item.id)}
+                onClick={() => handleSelectTab(item.id)}
                 className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
                   active
                     ? 'bg-[#EFF6FF] text-[#1D4ED8]'
@@ -523,15 +705,31 @@ export default function App() {
           })}
         </nav>
 
-        <div className="px-5 py-4 border-t border-slate-200 text-xs text-slate-500 space-y-1">
-          <div>{t('Poslední sync', 'Last sync')}</div>
-          <div className="font-mono tabular-nums text-slate-800">
-            {formatDateTimeCz(data?.lastSyncAt, lang)}
+        <div className="px-5 py-4 border-t border-slate-200 text-xs text-slate-500 space-y-2">
+          <div className="space-y-0.5">
+            <div>{t('Poslední sync', 'Last sync')}</div>
+            <div className="font-mono tabular-nums text-slate-800">
+              {formatDateTimeCz(data?.lastSyncAt, lang)}
+            </div>
+            <div className="pt-0.5 text-[11px] text-slate-400">
+              {data?.storageEngine === 'mariadb'
+                ? 'MariaDB (.env)'
+                : t('Lokální úložiště · MariaDB ready', 'Local store · MariaDB ready')}
+            </div>
           </div>
-          <div className="pt-1 text-[11px] text-slate-400">
-            {data?.storageEngine === 'mariadb'
-              ? 'MariaDB (.env)'
-              : t('Lokální úložiště · MariaDB ready', 'Local store · MariaDB ready')}
+
+          <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+            <span className="font-mono text-xs text-slate-700 truncate" title={auth.user?.username}>
+              {auth.user?.username}
+            </span>
+            <button
+              type="button"
+              onClick={() => void logoutUser('manual')}
+              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>{t('Odhlásit', 'Sign out')}</span>
+            </button>
           </div>
         </div>
       </aside>
@@ -553,7 +751,7 @@ export default function App() {
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <nav className="flex-1 px-3 py-4 space-y-1">
+            <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
               {NAV_ITEMS.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.id;
@@ -561,10 +759,7 @@ export default function App() {
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => {
-                      setActiveTab(item.id);
-                      setMobileMenuOpen(false);
-                    }}
+                    onClick={() => handleSelectTab(item.id)}
                     className={`w-full flex items-center gap-2.5 px-3 py-2 text-sm font-medium rounded-md whitespace-nowrap ${
                       active
                         ? 'bg-[#EFF6FF] text-[#1D4ED8]'
@@ -577,9 +772,24 @@ export default function App() {
                 );
               })}
             </nav>
-            <div className="px-4 py-3 border-t border-slate-200 flex items-center justify-between">
-              <span className="text-xs text-slate-500">{t('Jazyk', 'Language')}</span>
-              <LanguageSwitch />
+            <div className="px-4 py-3 border-t border-slate-200 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs text-slate-500">{t('Jazyk', 'Language')}</span>
+                <LanguageSwitch />
+              </div>
+              <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+                <span className="font-mono text-xs text-slate-700 truncate">
+                  {auth.user?.username}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void logoutUser('manual')}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>{t('Odhlásit', 'Sign out')}</span>
+                </button>
+              </div>
             </div>
           </div>
           <div className="flex-1 bg-slate-950/35" onClick={() => setMobileMenuOpen(false)} />
@@ -662,7 +872,7 @@ export default function App() {
               <span>{error}</span>
               <button
                 type="button"
-                onClick={loadDashboard}
+                onClick={() => void loadActiveView(activeTab)}
                 className="font-medium underline whitespace-nowrap cursor-pointer"
               >
                 {t('Zkusit znovu', 'Retry')}
@@ -670,7 +880,7 @@ export default function App() {
             </div>
           )}
 
-          {loading && !data && (
+          {(loading || (tabLoading && !data)) && (
             <div className="space-y-4 animate-pulse">
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                 {[1, 2, 3, 4].map((n) => (
@@ -678,6 +888,12 @@ export default function App() {
                 ))}
               </div>
               <div className="h-96 bg-white border border-slate-200 rounded-lg" />
+            </div>
+          )}
+
+          {data && tabLoading && (
+            <div className="h-0.5 w-full bg-slate-200 rounded-full overflow-hidden">
+              <div className="h-full w-1/3 bg-[#1D4ED8] animate-pulse" />
             </div>
           )}
 
@@ -821,24 +1037,24 @@ export default function App() {
         </main>
       </div>
 
-      {/* Operator Detail Slide-Over */}
-      {data && (
-        <ProviderDetailDrawer
-          providerId={selectedProviderId}
-          data={data}
-          onClose={() => setSelectedProviderId(null)}
-          onOpenArchive={setSelectedArchiveId}
-          onSyncProvider={(providerId) => handleGlobalSync({ providerId })}
-          onUpdatePrice={handleUpdatePrice}
-          syncing={syncing}
-        />
-      )}
+      {/* Operator Detail Slide-Over (Lazy DB fetch on open) */}
+      <ProviderDetailDrawer
+        providerId={selectedProviderId}
+        onClose={() => setSelectedProviderId(null)}
+        onOpenArchive={setSelectedArchiveId}
+        onSyncProvider={(providerId) => handleGlobalSync({ providerId })}
+        onUpdatePrice={handleUpdatePrice}
+        syncing={syncing}
+      />
 
       {/* Archived Source Content Slide-Over (Original + CS + EN mutations) */}
       <ArchiveDrawer
         archiveId={selectedArchiveId}
         onClose={() => setSelectedArchiveId(null)}
-        onDashboardUpdated={(dash) => setData(dash)}
+        onArchiveUpdated={() => {
+          void loadOverview();
+          void loadTabData(activeTab);
+        }}
       />
     </div>
   );
