@@ -83,10 +83,17 @@ function toMysqlDatetime(iso: string | null): string | null {
 
 function fromMysqlDate(val: unknown): string {
   if (!val) return new Date().toISOString();
-  if (val instanceof Date) return val.toISOString();
-  const str = String(val);
-  if (str.includes('T')) return str;
-  return new Date(str.replace(' ', 'T') + 'Z').toISOString();
+  if (val instanceof Date) {
+    return Number.isNaN(val.getTime()) ? new Date().toISOString() : val.toISOString();
+  }
+  const str = String(val).trim();
+  if (!str) return new Date().toISOString();
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(str)) {
+    const parsed = new Date(str.replace(' ', 'T') + 'Z');
+    return Number.isNaN(parsed.getTime()) ? new Date().toISOString() : parsed.toISOString();
+  }
+  const parsed = new Date(str);
+  return Number.isNaN(parsed.getTime()) ? new Date().toISOString() : parsed.toISOString();
 }
 
 function parseJsonArray<T>(val: unknown): T[] {
@@ -239,6 +246,7 @@ class FulfillmentStore implements AuthPersistenceAdapter {
           user,
           password,
           database,
+          timezone: 'Z',
           waitForConnections: true,
           connectionLimit: 10,
           connectTimeout: 5000,
@@ -1145,7 +1153,7 @@ class FulfillmentStore implements AuthPersistenceAdapter {
         'SELECT MAX(last_checked_at) AS last_sync FROM monitored_sources',
       );
       const val = (rows as Array<{ last_sync?: unknown }>)[0]?.last_sync;
-      return val ? new Date(String(val).replace(' ', 'T') + 'Z').toISOString() : null;
+      return val ? fromMysqlDate(val) : null;
     }
     return this.state.lastSyncAt;
   }
