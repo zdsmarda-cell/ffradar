@@ -1,8 +1,8 @@
+import './src/server/loadEnv.ts';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
-import 'dotenv/config';
 import express from 'express';
 import { MARIADB_SCHEMA_SQL } from './src/server/db/schemaSql.ts';
 import { store } from './src/server/db/store.ts';
