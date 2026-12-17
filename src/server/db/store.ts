@@ -510,12 +510,43 @@ class FulfillmentStore implements AuthPersistenceAdapter {
     } catch {
       // Standalone bundled server.mjs deployment without src/ directory — use embedded schema
     }
-    const statements = sqlText
-      .split(/;\s*\n/)
+    const cleanedSql = sqlText
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .filter((line) => !line.trim().startsWith('--'))
+      .join('\n');
+    const statements = cleanedSql
+      .split(/;\s*(?:\n|$)/)
       .map((s) => s.trim())
-      .filter((s) => s.length > 0 && !s.startsWith('--'));
+      .filter((s) => s.length > 0);
     for (const stmt of statements) {
       await this.pool.query(stmt);
+    }
+
+    // Idempotent column migrations for existing production MariaDB tables
+    const migrations = [
+      "ALTER TABLE archives ADD COLUMN IF NOT EXISTS original_language VARCHAR(16) NOT NULL DEFAULT 'EN'",
+      'ALTER TABLE archives ADD COLUMN IF NOT EXISTS variants_json JSON NULL',
+      'ALTER TABLE news_items ADD COLUMN IF NOT EXISTS title_en VARCHAR(500) NULL',
+      'ALTER TABLE news_items ADD COLUMN IF NOT EXISTS title_original VARCHAR(500) NULL',
+      "ALTER TABLE news_items ADD COLUMN IF NOT EXISTS language VARCHAR(16) NOT NULL DEFAULT 'EN'",
+      'ALTER TABLE news_items ADD COLUMN IF NOT EXISTS summary_en TEXT NULL',
+      'ALTER TABLE news_items ADD COLUMN IF NOT EXISTS summary_original TEXT NULL',
+      'ALTER TABLE news_items ADD COLUMN IF NOT EXISTS key_facts_en_json JSON NULL',
+      'ALTER TABLE clients ADD COLUMN IF NOT EXISTS until_date VARCHAR(32) NULL',
+      "ALTER TABLE clients ADD COLUMN IF NOT EXISTS status VARCHAR(24) NOT NULL DEFAULT 'active'",
+      "ALTER TABLE clients ADD COLUMN IF NOT EXISTS verification_note TEXT NOT NULL DEFAULT ''",
+      'ALTER TABLE clients ADD COLUMN IF NOT EXISTS last_verified_at DATETIME NULL',
+      "ALTER TABLE monitored_sources ADD COLUMN IF NOT EXISTS language VARCHAR(16) NOT NULL DEFAULT 'EN'",
+      "ALTER TABLE monitored_sources ADD COLUMN IF NOT EXISTS region VARCHAR(64) NOT NULL DEFAULT 'EU'",
+      'ALTER TABLE search_queries ADD COLUMN IF NOT EXISTS contacts_discovered INT NOT NULL DEFAULT 0',
+    ];
+    for (const ddl of migrations) {
+      try {
+        await this.pool.query(ddl);
+      } catch {
+        // Ignore if column already exists on engines without ADD COLUMN IF NOT EXISTS
+      }
     }
   }
 
