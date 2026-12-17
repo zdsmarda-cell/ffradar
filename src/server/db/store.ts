@@ -174,11 +174,17 @@ class FulfillmentStore {
     await ensureStorageDirs();
     await fs.mkdir(path.dirname(LOCAL_DB_PATH), { recursive: true });
 
-    const host = process.env.MARIADB_HOST?.trim();
-    const user = process.env.MARIADB_USER?.trim();
-    const database = process.env.MARIADB_DATABASE?.trim();
-    const port = Number(process.env.MARIADB_PORT || 3306);
-    const password = process.env.MARIADB_PASSWORD || '';
+    const host = (process.env.DB_HOST || process.env.MARIADB_HOST || '').trim();
+    const user = (process.env.DB_USER || process.env.MARIADB_USER || '').trim();
+    const database = (process.env.DB_NAME || process.env.MARIADB_DATABASE || '').trim();
+    const rawPort =
+      process.env.DB_PORT ||
+      process.env.MARIADB_PORT ||
+      (process.env.DB_HOST && process.env.PORT ? process.env.PORT : '3306');
+    const parsedPort = Number(rawPort);
+    const port = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : 3306;
+    const password = process.env.DB_PASSWORD ?? process.env.MARIADB_PASSWORD ?? '';
+    const useSsl = process.env.DB_SSL === 'true' || process.env.MARIADB_SSL === 'true';
     this.mariadbConfigured = Boolean(host && user && database);
 
     if (this.mariadbConfigured && host && user && database) {
@@ -192,7 +198,7 @@ class FulfillmentStore {
           waitForConnections: true,
           connectionLimit: 10,
           connectTimeout: 5000,
-          ssl: process.env.MARIADB_SSL === 'true' ? {} : undefined,
+          ssl: useSsl ? {} : undefined,
         });
         await this.pool.query('SELECT 1');
         await this.ensureMariaDbTables();

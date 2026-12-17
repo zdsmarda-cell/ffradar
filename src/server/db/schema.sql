@@ -1,5 +1,5 @@
 -- MariaDB DDL Schema for FulfillRadar EU
--- Configure connection in .env (MARIADB_HOST, MARIADB_PORT, MARIADB_USER, MARIADB_PASSWORD, MARIADB_DATABASE)
+-- Configure connection in .env (DB_HOST, DB_USER, DB_PASSWORD, DB_NAME, PORT)
 
 CREATE TABLE IF NOT EXISTS archives (
   id VARCHAR(64) PRIMARY KEY,

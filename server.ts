@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import https from 'node:https';
 import path from 'node:path';
 import 'dotenv/config';
 import express from 'express';
@@ -39,7 +40,25 @@ import type {
   SourceType,
 } from './src/types/fulfillment.ts';
 
-const PORT = Number(process.env.PORT || 3000);
+function resolveAppPort(): number {
+  const explicitAppPort = Number(process.env.APP_PORT);
+  if (Number.isInteger(explicitAppPort) && explicitAppPort > 0 && explicitAppPort <= 65535) {
+    return explicitAppPort;
+  }
+  const fallbackPort = Number(process.env.PORT);
+  // Avoid binding Express to MariaDB port when PORT=3306 is configured for DB_HOST
+  if (
+    Number.isInteger(fallbackPort) &&
+    fallbackPort > 0 &&
+    fallbackPort <= 65535 &&
+    !(process.env.DB_HOST && fallbackPort === 3306)
+  ) {
+    return fallbackPort;
+  }
+  return 3000;
+}
+
+const APP_PORT = resolveAppPort();
 const SYNC_INTERVAL_HOURS = Math.max(1, Number(process.env.SYNC_INTERVAL_HOURS || 24));
 
 function computeNextWeeklyMonday(): string {
@@ -799,8 +818,41 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`[FulfillRadar EU] Server listening on http://0.0.0.0:${PORT}`);
+  const sslKeyPath = process.env.SSL_KEY_PATH?.trim();
+  const sslCertPath = process.env.SSL_CERT_PATH?.trim();
+  const sslCaPath = process.env.SSL_CA_PATH?.trim();
+
+  if (sslKeyPath && sslCertPath) {
+    try {
+      if (!fs.existsSync(sslKeyPath) || !fs.existsSync(sslCertPath)) {
+        console.warn(
+          '[FulfillRadar EU] SSL_KEY_PATH or SSL_CERT_PATH does not exist on disk — falling back to HTTP.',
+        );
+      } else {
+        const key = fs.readFileSync(sslKeyPath, 'utf8');
+        const cert = fs.readFileSync(sslCertPath, 'utf8');
+        if (cert.includes('BEGIN CERTIFICATE REQUEST')) {
+          console.warn(
+            '[FulfillRadar EU] SSL_CERT_PATH points to a .csr (Certificate Signing Request) instead of a signed X.509 certificate (.crt/.pem) — falling back to HTTP.',
+          );
+        } else {
+          const ca = sslCaPath && fs.existsSync(sslCaPath) ? fs.readFileSync(sslCaPath, 'utf8') : undefined;
+          https.createServer({ key, cert, ...(ca ? { ca } : {}) }, app).listen(APP_PORT, '0.0.0.0', () => {
+            console.log(`[FulfillRadar EU] HTTPS server listening on https://0.0.0.0:${APP_PORT}`);
+          });
+          return;
+        }
+      }
+    } catch (err) {
+      console.warn(
+        '[FulfillRadar EU] Failed to initialize HTTPS with SSL_KEY_PATH/SSL_CERT_PATH — falling back to HTTP:',
+        err instanceof Error ? err.message : err,
+      );
+    }
+  }
+
+  app.listen(APP_PORT, '0.0.0.0', () => {
+    console.log(`[FulfillRadar EU] Server listening on http://0.0.0.0:${APP_PORT}`);
   });
 }
 
