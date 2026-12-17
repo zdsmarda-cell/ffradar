@@ -127,7 +127,10 @@ async function startServer() {
   scheduleAutomation();
 
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({ limit: '1mb' }));
+
+  const REFRESH_COOKIE_NAME = 'ffradar_rt';
 
   const configuredCorsOrigins = new Set(
     [
@@ -146,27 +149,105 @@ async function startServer() {
       .filter(Boolean),
   );
 
+  const isAllowedOriginRequest = (req: express.Request, originHeader: string): string | null => {
+    try {
+      const parsedOrigin = new URL(originHeader);
+      const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '');
+      const serverHostname = hostHeader.split(':')[0].toLowerCase();
+      const isSameHostname =
+        Boolean(serverHostname) && parsedOrigin.hostname.toLowerCase() === serverHostname;
+      const isAllowed =
+        (parsedOrigin.protocol === 'https:' || parsedOrigin.protocol === 'http:') &&
+        (isSameHostname || configuredCorsOrigins.has(parsedOrigin.origin));
+      return isAllowed ? parsedOrigin.origin : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const parseCookies = (cookieHeader: string | undefined): Record<string, string> => {
+    const out: Record<string, string> = {};
+    if (!cookieHeader) return out;
+    for (const part of cookieHeader.split(';')) {
+      const idx = part.indexOf('=');
+      if (idx <= 0) continue;
+      const key = part.slice(0, idx).trim();
+      const rawVal = part.slice(idx + 1).trim();
+      if (!key) continue;
+      try {
+        out[key] = decodeURIComponent(rawVal);
+      } catch {
+        out[key] = rawVal;
+      }
+    }
+    return out;
+  };
+
+  const isHttpsContext = (req: express.Request): boolean => {
+    const forwardedProto = String(req.headers['x-forwarded-proto'] || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const originHeader = String(req.headers.origin || '').toLowerCase();
+    return Boolean(req.secure || forwardedProto === 'https' || originHeader.startsWith('https://'));
+  };
+
+  const setRefreshCookie = (
+    req: express.Request,
+    res: express.Response,
+    token: string,
+    maxAgeSeconds: number,
+  ) => {
+    const parts = [
+      `${REFRESH_COOKIE_NAME}=${encodeURIComponent(token)}`,
+      'Path=/api/auth',
+      `Max-Age=${Math.max(60, Math.floor(maxAgeSeconds))}`,
+      'HttpOnly',
+    ];
+    if (isHttpsContext(req)) {
+      parts.push('Secure', 'SameSite=None', 'Partitioned');
+    } else {
+      parts.push('SameSite=Lax');
+    }
+    res.append('Set-Cookie', parts.join('; '));
+  };
+
+  const clearRefreshCookie = (req: express.Request, res: express.Response) => {
+    const parts = [
+      `${REFRESH_COOKIE_NAME}=`,
+      'Path=/api/auth',
+      'Max-Age=0',
+      'Expires=Thu, 01 Jan 1970 00:00:00 GMT',
+      'HttpOnly',
+    ];
+    if (isHttpsContext(req)) {
+      parts.push('Secure', 'SameSite=None', 'Partitioned');
+    } else {
+      parts.push('SameSite=Lax');
+    }
+    res.append('Set-Cookie', parts.join('; '));
+  };
+
+  const verifyCookieCsrf = (req: express.Request): boolean => {
+    const xrw = String(req.headers['x-requested-with'] || '').trim();
+    if (!xrw) return false;
+    const originHeader = req.headers.origin;
+    if (originHeader && !isAllowedOriginRequest(req, originHeader)) {
+      return false;
+    }
+    return true;
+  };
+
   app.use((req, res, next) => {
     const originHeader = req.headers.origin;
     if (originHeader) {
-      try {
-        const parsedOrigin = new URL(originHeader);
-        const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '');
-        const serverHostname = hostHeader.split(':')[0].toLowerCase();
-        const isSameHostname =
-          Boolean(serverHostname) && parsedOrigin.hostname.toLowerCase() === serverHostname;
-        const isAllowedOrigin =
-          (parsedOrigin.protocol === 'https:' || parsedOrigin.protocol === 'http:') &&
-          (isSameHostname || configuredCorsOrigins.has(parsedOrigin.origin));
-
-        if (isAllowedOrigin) {
-          res.setHeader('Access-Control-Allow-Origin', parsedOrigin.origin);
-          res.setHeader('Vary', 'Origin');
-          res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
-          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
-        }
-      } catch {
-        // Ignore malformed Origin header
+      const allowedOrigin = isAllowedOriginRequest(req, originHeader);
+      if (allowedOrigin) {
+        res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
+        res.setHeader('Vary', 'Origin');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
       }
     }
     if (req.method === 'OPTIONS') {
@@ -190,6 +271,7 @@ async function startServer() {
         res.status(401).json({ error: 'Neplatné přihlašovací údaje.' });
         return;
       }
+      setRefreshCookie(req, res, tokens.refreshToken, tokens.inactivityTimeoutSeconds);
       res.json(tokens);
     } catch (err) {
       console.error('POST /api/auth/login error:', err);
@@ -200,12 +282,24 @@ async function startServer() {
   app.post('/api/auth/refresh', async (req, res) => {
     try {
       const body = (req.body || {}) as { refreshToken?: string };
-      if (typeof body.refreshToken !== 'string' || !body.refreshToken.trim()) {
-        res.status(401).json({ error: 'Chybí refresh token.', code: 'INVALID_REFRESH' });
+      const bodyToken = typeof body.refreshToken === 'string' ? body.refreshToken.trim() : '';
+      const cookies = parseCookies(req.headers.cookie);
+      const cookieToken = cookies[REFRESH_COOKIE_NAME]?.trim() || '';
+
+      if (cookieToken && !verifyCookieCsrf(req)) {
+        res.status(403).json({ error: 'Neplatný zdroj požadavku.', code: 'CSRF_REJECTED' });
         return;
       }
-      const result = await refreshAuthSession(store, body.refreshToken);
+
+      const tokenToUse = cookieToken || bodyToken;
+      if (!tokenToUse) {
+        res.status(401).json({ error: 'Chybí refresh token.', code: 'NO_SESSION' });
+        return;
+      }
+
+      const result = await refreshAuthSession(store, tokenToUse);
       if (!result.tokens) {
+        clearRefreshCookie(req, res);
         res.status(401).json({
           error:
             result.code === 'SESSION_IDLE_EXPIRED'
@@ -215,6 +309,7 @@ async function startServer() {
         });
         return;
       }
+      setRefreshCookie(req, res, result.tokens.refreshToken, result.tokens.inactivityTimeoutSeconds);
       res.json(result.tokens);
     } catch (err) {
       console.error('POST /api/auth/refresh error:', err);
@@ -225,9 +320,20 @@ async function startServer() {
   app.post('/api/auth/logout', async (req, res) => {
     try {
       const body = (req.body || {}) as { refreshToken?: string };
+      const bodyToken = typeof body.refreshToken === 'string' ? body.refreshToken.trim() : '';
+      const cookies = parseCookies(req.headers.cookie);
+      const cookieToken = cookies[REFRESH_COOKIE_NAME]?.trim() || '';
+
+      if (cookieToken && !verifyCookieCsrf(req)) {
+        res.status(403).json({ error: 'Neplatný zdroj požadavku.' });
+        return;
+      }
+
+      const tokenToRevoke = cookieToken || bodyToken || undefined;
       await revokeSessionByRefreshOrId(store, {
-        refreshToken: typeof body.refreshToken === 'string' ? body.refreshToken : undefined,
+        refreshToken: tokenToRevoke,
       });
+      clearRefreshCookie(req, res);
       res.json({ ok: true });
     } catch (err) {
       console.error('POST /api/auth/logout error:', err);

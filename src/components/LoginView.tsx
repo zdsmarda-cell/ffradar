@@ -126,7 +126,6 @@ export function LoginView({ logoutReason }: LoginViewProps) {
                 required
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="eusradar"
                 className="w-full px-3 py-2 text-sm bg-white border border-slate-300 rounded-md focus:outline-none focus:border-[#1D4ED8]"
               />
             </div>

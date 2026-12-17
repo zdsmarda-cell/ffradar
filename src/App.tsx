@@ -39,6 +39,7 @@ import {
   authFetch,
   getAuthState,
   logoutUser,
+  restoreSession,
   subscribeAuthState,
   type ClientAuthState,
 } from './utils/api';
@@ -218,7 +219,7 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   useEffect(() => {
-    return subscribeAuthState((next) => {
+    const unsubscribe = subscribeAuthState((next) => {
       setAuth(next);
       if (!next.authenticated) {
         setData(null);
@@ -229,6 +230,8 @@ export default function App() {
         setNotice(null);
       }
     });
+    void restoreSession();
+    return unsubscribe;
   }, []);
 
   const loadOverview = useCallback(async () => {
@@ -638,6 +641,18 @@ export default function App() {
       setResearchingShipping(false);
     }
   };
+
+  // Silently check persistent HttpOnly session before showing login screen
+  if (auth.restoring) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-4">
+        <div className="flex items-center gap-2.5 text-sm text-slate-600">
+          <RefreshCw className="w-4 h-4 animate-spin text-[#1D4ED8]" />
+          <span>{t('Ověřuji relaci...', 'Restoring session...')}</span>
+        </div>
+      </div>
+    );
+  }
 
   // Gate entire application behind login screen until JWT session is active
   if (!auth.authenticated) {

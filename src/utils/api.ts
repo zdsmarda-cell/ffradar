@@ -49,9 +49,15 @@ export type LogoutReason = 'manual' | 'idle_timeout' | 'session_expired' | null;
 
 export interface ClientAuthState {
   authenticated: boolean;
+  restoring: boolean;
   user: AuthUser | null;
   logoutReason: LogoutReason;
 }
+
+const AUTH_REQUEST_HEADERS = {
+  'Content-Type': 'application/json',
+  'X-Requested-With': 'FulfillRadar',
+};
 
 let accessToken: string | null = null;
 let refreshToken: string | null = null;
@@ -60,6 +66,8 @@ let inactivityTimeoutMs = 24 * 60 * 60 * 1000;
 let lastActivityMs = Date.now();
 let currentUser: AuthUser | null = null;
 let lastLogoutReason: LogoutReason = null;
+let restoringSession = true;
+let restorePromise: Promise<boolean> | null = null;
 let refreshPromise: Promise<boolean> | null = null;
 let monitorTimer: ReturnType<typeof setInterval> | null = null;
 let activityListenersBound = false;
@@ -69,6 +77,7 @@ const authListeners = new Set<(state: ClientAuthState) => void>();
 function emitAuthState() {
   const snapshot: ClientAuthState = {
     authenticated: Boolean(accessToken && currentUser),
+    restoring: restoringSession,
     user: currentUser,
     logoutReason: lastLogoutReason,
   };
@@ -80,6 +89,7 @@ function emitAuthState() {
 export function getAuthState(): ClientAuthState {
   return {
     authenticated: Boolean(accessToken && currentUser),
+    restoring: restoringSession,
     user: currentUser,
     logoutReason: lastLogoutReason,
   };
@@ -127,7 +137,7 @@ function startAuthMonitor() {
   bindActivityListeners();
   stopAuthMonitor();
   monitorTimer = setInterval(async () => {
-    if (!accessToken || !refreshToken) return;
+    if (!accessToken) return;
     const now = Date.now();
     // 24-hour inactivity auto-logout
     if (now - lastActivityMs >= inactivityTimeoutMs) {
@@ -149,6 +159,7 @@ export function setAuthSession(payload: AuthTokensPayload) {
   inactivityTimeoutMs = Math.max(60, payload.inactivityTimeoutSeconds) * 1000;
   lastActivityMs = Date.now();
   lastLogoutReason = null;
+  restoringSession = false;
   startAuthMonitor();
   emitAuthState();
 }
@@ -159,8 +170,57 @@ export function clearAuthSession(reason: LogoutReason = 'manual') {
   currentUser = null;
   accessExpiresAtMs = 0;
   lastLogoutReason = reason;
+  restoringSession = false;
   stopAuthMonitor();
   emitAuthState();
+}
+
+/**
+ * Restores an active login session on page reload via the server-managed HttpOnly refresh cookie.
+ */
+export async function restoreSession(): Promise<boolean> {
+  if (accessToken && currentUser) {
+    if (restoringSession) {
+      restoringSession = false;
+      emitAuthState();
+    }
+    return true;
+  }
+  if (restorePromise) return restorePromise;
+
+  restoringSession = true;
+  emitAuthState();
+
+  restorePromise = (async () => {
+    try {
+      const res = await fetch(apiUrl('/api/auth/refresh'), {
+        method: 'POST',
+        credentials: 'include',
+        headers: AUTH_REQUEST_HEADERS,
+        body: JSON.stringify({}),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (res.ok && json.accessToken && json.user) {
+        setAuthSession(json as AuthTokensPayload);
+        return true;
+      }
+      if (json.code === 'SESSION_IDLE_EXPIRED') {
+        clearAuthSession('idle_timeout');
+        return false;
+      }
+      restoringSession = false;
+      emitAuthState();
+      return false;
+    } catch {
+      restoringSession = false;
+      emitAuthState();
+      return false;
+    } finally {
+      restorePromise = null;
+    }
+  })();
+
+  return restorePromise;
 }
 
 export async function loginWithCredentials(
@@ -169,7 +229,8 @@ export async function loginWithCredentials(
 ): Promise<AuthTokensPayload> {
   const res = await fetch(apiUrl('/api/auth/login'), {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    credentials: 'include',
+    headers: AUTH_REQUEST_HEADERS,
     body: JSON.stringify({ username, password }),
   });
   const json = await res.json().catch(() => ({}));
@@ -184,21 +245,19 @@ export async function loginWithCredentials(
 export async function logoutUser(reason: LogoutReason = 'manual'): Promise<void> {
   const tokenToRevoke = refreshToken;
   clearAuthSession(reason);
-  if (tokenToRevoke) {
-    try {
-      await fetch(apiUrl('/api/auth/logout'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refreshToken: tokenToRevoke }),
-      });
-    } catch {
-      // Ignore network errors during logout cleanup
-    }
+  try {
+    await fetch(apiUrl('/api/auth/logout'), {
+      method: 'POST',
+      credentials: 'include',
+      headers: AUTH_REQUEST_HEADERS,
+      body: JSON.stringify(tokenToRevoke ? { refreshToken: tokenToRevoke } : {}),
+    });
+  } catch {
+    // Ignore network errors during logout cleanup
   }
 }
 
 export async function refreshSessionTokens(): Promise<boolean> {
-  if (!refreshToken) return false;
   if (Date.now() - lastActivityMs >= inactivityTimeoutMs) {
     await logoutUser('idle_timeout');
     return false;
@@ -210,8 +269,9 @@ export async function refreshSessionTokens(): Promise<boolean> {
     try {
       const res = await fetch(apiUrl('/api/auth/refresh'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ refreshToken: activeRefresh }),
+        credentials: 'include',
+        headers: AUTH_REQUEST_HEADERS,
+        body: JSON.stringify(activeRefresh ? { refreshToken: activeRefresh } : {}),
       });
       const json = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -239,7 +299,7 @@ export async function authFetch(path: string, init: RequestInit = {}): Promise<R
   }
 
   // Proactively refresh if access token is within 30s of expiry
-  if (accessToken && refreshToken && accessExpiresAtMs - Date.now() <= 30_000) {
+  if (accessToken && accessExpiresAtMs - Date.now() <= 30_000) {
     await refreshSessionTokens();
   }
 
@@ -253,7 +313,7 @@ export async function authFetch(path: string, init: RequestInit = {}): Promise<R
   };
 
   let res = await fetch(apiUrl(path), { ...init, headers: buildHeaders() });
-  if (res.status === 401 && refreshToken) {
+  if (res.status === 401) {
     const cloned = res.clone();
     const errJson = await cloned.json().catch(() => ({}));
     if (errJson.code === 'SESSION_IDLE_EXPIRED') {
@@ -264,8 +324,6 @@ export async function authFetch(path: string, init: RequestInit = {}): Promise<R
     if (refreshed) {
       res = await fetch(apiUrl(path), { ...init, headers: buildHeaders() });
     }
-  } else if (res.status === 401) {
-    clearAuthSession('session_expired');
   }
 
   return res;
